@@ -1,12 +1,19 @@
 pub mod analytics;
+pub mod crdt;
 pub mod fountain;
-pub mod interop;
 pub mod layout;
 pub mod lookup;
-pub mod melter;
 pub mod names;
 pub mod pdf;
-pub mod server;
 pub mod templates;
 pub mod ttf_img;
+pub mod wasm_api;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod interop;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod melter;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod workspace;

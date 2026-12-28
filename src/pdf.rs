@@ -1,16 +1,26 @@
+#[cfg(not(target_arch = "wasm32"))]
 use crate::fountain::Document;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::layout::layout_script_with_changed_set;
 use crate::layout::{
-    layout_script_with_changed_set, span_width_pt, spans_width_pt, BookmarkEntry, FontFamily,
-    LaidOutPage, LaidOutScript, LayoutOptions, PositionedRun, CHAR_WIDTH_PT, FONT_SIZE_PT,
+    span_width_pt, spans_width_pt, BookmarkEntry, FontFamily, LaidOutPage, LaidOutScript,
+    LayoutOptions, PositionedRun, CHAR_WIDTH_PT, FONT_SIZE_PT,
 };
-use crate::ttf_img::{load_workspace_image, TrueTypeFont};
+use crate::ttf_img::{load_workspace_image, style_slot_index, TrueTypeFont};
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Result;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Cursor;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use zip::write::SimpleFileOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use zip::ZipWriter;
 
 pub fn render_pdf(script: &LaidOutScript) -> Vec<u8> {
@@ -54,21 +64,26 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         })
         .collect();
 
-    // Check if any span across the document requires TrueType `/Type0` Identity-H Unicode glyphs!
-    let mut unicode_chars: BTreeMap<u16, char> = BTreeMap::new();
-    let maybe_ttf = if script_has_non_winansi(script) {
-        TrueTypeFont::load_system_unicode_monospace()
-    } else {
-        None
-    };
-
-    if let Some(ttf) = maybe_ttf {
+    // Collect per-(FontFamily, bold, italic) TrueType `/Type0` Identity-H Unicode glyphs and embed subsetted SFNT streams!
+    let mut unicode_by_slot: BTreeMap<usize, (&'static TrueTypeFont, BTreeMap<u16, char>)> =
+        BTreeMap::new();
+    if script_has_non_winansi(script) {
         for pg in &script.pages {
             for r in &pg.runs {
                 for sp in &r.spans {
                     if !is_all_winansi(&sp.text) {
-                        for ch in sp.text.chars() {
-                            unicode_chars.insert(ttf.glyph_id(ch), ch);
+                        if let Some(ttf) =
+                            TrueTypeFont::load_for_style(pg.font_family, sp.bold, sp.italic)
+                        {
+                            let slot = style_slot_index(pg.font_family, sp.bold, sp.italic);
+                            let entry = unicode_by_slot
+                                .entry(slot)
+                                .or_insert_with(|| (ttf, BTreeMap::new()));
+                            for ch in sp.text.chars() {
+                                if !is_winansi_char(ch) {
+                                    entry.1.insert(ttf.glyph_id(ch), ch);
+                                }
+                            }
                         }
                     }
                 }
@@ -76,24 +91,20 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         }
     }
 
-    let unicode_font_id = if let Some(ttf) = maybe_ttf {
-        if !unicode_chars.is_empty() {
-            Some(embed_truetype_type0_font(&mut builder, ttf, &unicode_chars))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     let mut font_res_map: String = font_ids
         .iter()
         .enumerate()
         .map(|(idx, obj_id)| format!("/F{} {} 0 R", idx + 1, obj_id))
         .collect::<Vec<_>>()
         .join(" ");
-    if let Some(uf_id) = unicode_font_id {
-        font_res_map.push_str(&format!(" /FTU {} 0 R", uf_id));
+
+    let mut embedded_unicode_slots: HashMap<usize, &'static TrueTypeFont> = HashMap::new();
+    for (slot, (ttf, used_map)) in &unicode_by_slot {
+        if !used_map.is_empty() {
+            let uf_id = embed_truetype_type0_font(&mut builder, ttf, used_map);
+            font_res_map.push_str(&format!(" /FTU{} {} 0 R", slot, uf_id));
+            embedded_unicode_slots.insert(*slot, ttf);
+        }
     }
 
     // Deduplicate and embed any PNG/JPEG images referenced on pages
@@ -162,7 +173,7 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         let content_bytes = build_page_content_stream(
             page,
             watermark,
-            maybe_ttf.filter(|_| unicode_font_id.is_some()),
+            &embedded_unicode_slots,
             &page_xobjs,
         );
         let compressed = zlib_compress(&content_bytes);
@@ -250,13 +261,15 @@ fn embed_truetype_type0_font(
     ttf: &TrueTypeFont,
     used_glyphs: &BTreeMap<u16, char>,
 ) -> usize {
-    let compressed_ttf = zlib_compress(&ttf.raw_ttf);
+    let gids_set: BTreeSet<u16> = used_glyphs.keys().copied().collect();
+    let subset_bytes = ttf.subset(&gids_set);
+    let compressed_ttf = zlib_compress(&subset_bytes);
     let mut ff2 = Vec::with_capacity(compressed_ttf.len() + 96);
     write!(
         &mut ff2,
         "<< /Length {} /Length1 {} /Filter /FlateDecode >>\nstream\n",
         compressed_ttf.len(),
-        ttf.raw_ttf.len()
+        subset_bytes.len()
     )
     .unwrap();
     ff2.extend_from_slice(&compressed_ttf);
@@ -320,6 +333,7 @@ fn embed_truetype_type0_font(
     builder.add_object(type0_dict.into_bytes())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn render_watermarked_batch_zip(
     doc: &Document,
     base_options: &LayoutOptions,
@@ -468,7 +482,7 @@ fn extract_plain_meta(script: &LaidOutScript, keys: &[&str]) -> Option<String> {
 fn build_page_content_stream(
     page: &LaidOutPage,
     watermark: Option<&str>,
-    unicode_ttf: Option<&TrueTypeFont>,
+    unicode_slots: &HashMap<usize, &'static TrueTypeFont>,
     page_xobjs: &[(String, usize, u32, u32, &crate::layout::PositionedImage)],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(4096);
@@ -589,20 +603,16 @@ fn build_page_content_stream(
                 (true, true) => 3,
             };
             let font_idx = family_base + style_offset;
+            let slot = style_slot_index(page.font_family, span.bold, span.italic);
 
-            if let (Some(ttf), false) = (unicode_ttf, is_all_winansi(&span.text)) {
-                let uni_sz = match page.font_family {
-                    FontFamily::Courier => run_sz,
-                    FontFamily::Times => run_sz * (520.0 / 600.0),
-                    FontFamily::Helvetica => run_sz * (580.0 / 600.0),
-                };
+            if let (Some(&ttf), false) = (unicode_slots.get(&slot), is_all_winansi(&span.text)) {
                 for (winansi_seg, seg_txt) in split_winansi_segments(&span.text) {
                     if winansi_seg {
                         write!(&mut out, " /F{} {:.2} Tf ", font_idx, run_sz).unwrap();
                         write_pdf_string(&mut out, &seg_txt);
                         out.extend_from_slice(b" Tj");
                     } else {
-                        write!(&mut out, " /FTU {:.2} Tf <", uni_sz).unwrap();
+                        write!(&mut out, " /FTU{} {:.2} Tf <", slot, run_sz).unwrap();
                         for ch in seg_txt.chars() {
                             write!(&mut out, "{:04X}", ttf.glyph_id(ch)).unwrap();
                         }

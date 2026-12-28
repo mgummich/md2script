@@ -1,4 +1,4 @@
-const CACHE_NAME = "md2script-pwa-v2";
+const CACHE_NAME = "md2script-pwa-v3";
 const CORE_ASSETS = [
   "/",
   "/styles.css",
@@ -8,6 +8,9 @@ const CORE_ASSETS = [
   "/analytics.js",
   "/overview.js",
   "/modals.js",
+  "/crdt_client.js",
+  "/wasm_client.js",
+  "/engine.wasm",
   "/manifest.json"
 ];
 

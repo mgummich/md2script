@@ -1,4 +1,6 @@
 use crate::analytics::{analyze_script, generate_breakdown_report, ReportKind, ScreenplayAnalytics};
+use crate::crdt::{CrdtDoc, CrdtOp};
+pub use crate::fountain::sanitize_slug;
 use crate::fountain::{parse_fountain, rename_character};
 use crate::interop::{
     export_docx, export_epub, export_fdx, export_formatted_txt, export_html, export_rtf,
@@ -13,12 +15,14 @@ use crate::names::{search_character_names, NameSearchResponse};
 use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
 use crate::templates::{builtin_templates, ScriptTemplate, FEATURE_FILM_TEMPLATE};
 use crate::workspace::{
-    create_or_update_user, create_share_link, create_snapshot, delete_share_link, delete_user,
-    ensure_plugins_dir, get_snapshot, list_plugins, list_share_links_for_script, list_snapshots,
-    list_users, load_script_meta, load_sprints, load_users, resolve_share_link, save_script_meta,
-    save_sprints, spawn_file_watcher, three_way_merge_lines, verify_user_credentials,
-    PluginDescriptor, ScriptWorkspaceMeta, ShareLink, SnapshotRecord, SnapshotSummary,
-    SprintEntry, SprintTracker, UserRole, UserSummary,
+    create_or_update_user, create_persisted_session, create_share_link_with_options,
+    create_snapshot, delete_share_link, delete_user, ensure_plugins_dir, get_snapshot,
+    list_plugins, list_share_links_for_script, list_snapshots, list_users, load_script_meta,
+    load_sprints, load_users, resolve_persisted_session, revoke_persisted_session,
+    save_script_meta, save_sprints, spawn_file_watcher, three_way_merge_lines,
+    verify_share_link_access, verify_user_credentials, PluginDescriptor, ScriptWorkspaceMeta,
+    ShareAccessResult, ShareLink, SnapshotRecord, SnapshotSummary, SprintEntry, SprintTracker,
+    UserRole, UserSummary,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
@@ -47,6 +51,9 @@ const EMBEDDED_TIMELINE_JS: &str = include_str!("../web/timeline.js");
 const EMBEDDED_ANALYTICS_JS: &str = include_str!("../web/analytics.js");
 const EMBEDDED_OVERVIEW_JS: &str = include_str!("../web/overview.js");
 const EMBEDDED_MODALS_JS: &str = include_str!("../web/modals.js");
+const EMBEDDED_CRDT_CLIENT_JS: &str = include_str!("../web/crdt_client.js");
+const EMBEDDED_WASM_CLIENT_JS: &str = include_str!("../web/wasm_client.js");
+const EMBEDDED_ENGINE_WASM: &[u8] = include_bytes!("../web/engine.wasm");
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../web/manifest.json");
 const EMBEDDED_SW_JS: &str = include_str!("../web/sw.js");
 
@@ -63,6 +70,7 @@ pub struct RoomState {
     pub tx: broadcast::Sender<String>,
     pub revision: u64,
     pub content: String,
+    pub crdt: CrdtDoc,
     pub history: Vec<(u64, String)>,
     pub cursors: HashMap<String, PeerCursor>,
 }
@@ -72,6 +80,8 @@ pub struct AuthSession {
     pub username: String,
     pub role: UserRole,
     pub created_unix: u64,
+    #[serde(default)]
+    pub expires_unix: u64,
 }
 
 #[derive(Clone)]
@@ -243,6 +253,7 @@ pub struct LoginRequest {
     pub username: Option<String>,
     pub password: Option<String>,
     pub token: Option<String>,
+    pub ttl_hours: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -256,6 +267,13 @@ pub struct UpsertUserRequest {
 #[derive(Debug, Deserialize, Default)]
 pub struct CreateShareRequest {
     pub label: Option<String>,
+    pub ttl_hours: Option<u64>,
+    pub passcode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ShareAccessQuery {
+    pub passcode: Option<String>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -269,6 +287,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/analytics.js", get(serve_analytics_js))
         .route("/overview.js", get(serve_overview_js))
         .route("/modals.js", get(serve_modals_js))
+        .route("/crdt_client.js", get(serve_crdt_client_js))
+        .route("/wasm_client.js", get(serve_wasm_client_js))
+        .route("/engine.wasm", get(serve_engine_wasm))
         .route("/manifest.json", get(serve_manifest))
         .route("/sw.js", get(serve_sw))
         .route("/plugins/{filename}", get(serve_plugin_file))
@@ -358,10 +379,31 @@ async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthS
                 username: "studio-admin".to_string(),
                 role: UserRole::Admin,
                 created_unix: 0,
+                expires_unix: u64::MAX,
             });
         }
     }
-    state.sessions.read().await.get(tok).cloned()
+    let now_unix = Utc::now().timestamp().max(0) as u64;
+    if let Some(mem) = state.sessions.read().await.get(tok).cloned() {
+        if mem.expires_unix == 0 || mem.expires_unix > now_unix {
+            return Some(mem);
+        }
+    }
+    if let Some(persisted) = resolve_persisted_session(&state.scripts_dir, tok).await {
+        let sess = AuthSession {
+            username: persisted.username,
+            role: persisted.role,
+            created_unix: persisted.created_unix,
+            expires_unix: persisted.expires_unix,
+        };
+        state
+            .sessions
+            .write()
+            .await
+            .insert(tok.to_string(), sess.clone());
+        return Some(sess);
+    }
+    None
 }
 
 async fn optional_auth_middleware(
@@ -395,6 +437,7 @@ async fn optional_auth_middleware(
             username: "local".to_string(),
             role: UserRole::Admin,
             created_unix: 0,
+            expires_unix: u64::MAX,
         });
         req.extensions_mut().insert(session);
         return next.run(req).await;
@@ -501,6 +544,19 @@ async fn serve_overview_js(State(s): State<Arc<AppState>>) -> Response {
 async fn serve_modals_js(State(s): State<Arc<AppState>>) -> Response {
     serve_static_asset(&s.web_dir, "modals.js", EMBEDDED_MODALS_JS, "application/javascript; charset=utf-8").await
 }
+async fn serve_crdt_client_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "crdt_client.js", EMBEDDED_CRDT_CLIENT_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_wasm_client_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "wasm_client.js", EMBEDDED_WASM_CLIENT_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_engine_wasm(State(s): State<Arc<AppState>>) -> Response {
+    let disk_path = s.web_dir.join("engine.wasm");
+    let bytes = tokio::fs::read(disk_path)
+        .await
+        .unwrap_or_else(|_| EMBEDDED_ENGINE_WASM.to_vec());
+    ([(header::CONTENT_TYPE, "application/wasm")], bytes).into_response()
+}
 async fn serve_manifest(State(s): State<Arc<AppState>>) -> Response {
     serve_static_asset(&s.web_dir, "manifest.json", EMBEDDED_MANIFEST_JSON, "application/manifest+json").await
 }
@@ -584,24 +640,34 @@ async fn api_auth_login(
         }
     }
 
-    // 2. Multi-user account login (username + salted SHA-256 password)
+    // 2. Multi-user account login (username + Argon2id password, persisted with TTL)
     if let (Some(u), Some(p)) = (req.username.as_deref(), req.password.as_deref()) {
         if let Some(user) = verify_user_credentials(&state.scripts_dir, u, p).await {
-            let session_tok = format!("sess_{}", Uuid::new_v4().simple());
+            let ttl_secs = req
+                .ttl_hours
+                .unwrap_or(24 * 30)
+                .max(1)
+                .saturating_mul(3600);
+            let persisted =
+                create_persisted_session(&state.scripts_dir, &user.username, user.role, ttl_secs)
+                    .await
+                    .map_err(internal_err)?;
             let sess = AuthSession {
-                username: user.username.clone(),
-                role: user.role,
-                created_unix: Utc::now().timestamp() as u64,
+                username: persisted.username.clone(),
+                role: persisted.role,
+                created_unix: persisted.created_unix,
+                expires_unix: persisted.expires_unix,
             };
             state
                 .sessions
                 .write()
                 .await
-                .insert(session_tok.clone(), sess);
+                .insert(persisted.token.clone(), sess);
             return Ok(Json(serde_json::json!({
-                "token": session_tok,
+                "token": persisted.token,
                 "username": user.username,
                 "role": user.role,
+                "expires_unix": persisted.expires_unix,
             })));
         }
         // Fallback: allow entering MD2SCRIPT_AUTH_TOKEN inside the password box when username is empty/admin
@@ -633,6 +699,7 @@ async fn api_auth_logout(
         .map(|s| s.trim())
     {
         state.sessions.write().await.remove(tok);
+        let _ = revoke_persisted_session(&state.scripts_dir, tok).await;
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -700,15 +767,51 @@ async fn api_create_script_share(
             format!("Save script '{}' before creating a share link", slug),
         ));
     }
-    let link = create_share_link(
+    let link = create_share_link_with_options(
         &state.scripts_dir,
         &slug,
         req.label.as_deref().unwrap_or("Table Read Share"),
         &session.username,
+        req.ttl_hours,
+        req.passcode.as_deref(),
     )
     .await
     .map_err(internal_err)?;
     Ok(Json(link))
+}
+
+fn extract_share_passcode<'a>(
+    query: &'a ShareAccessQuery,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    query
+        .passcode
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-share-passcode")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+async fn resolve_verified_share(
+    state: &AppState,
+    token: &str,
+    passcode: Option<&str>,
+) -> Result<ShareLink, (StatusCode, String)> {
+    match verify_share_link_access(&state.scripts_dir, token, passcode).await {
+        ShareAccessResult::NotFound => {
+            Err((StatusCode::NOT_FOUND, "Share link not found".into()))
+        }
+        ShareAccessResult::Expired => Err((StatusCode::GONE, "Share link has expired".into())),
+        ShareAccessResult::PasscodeRequired => Err((
+            StatusCode::UNAUTHORIZED,
+            "Passcode required for this share link".into(),
+        )),
+        ShareAccessResult::Granted(link) => Ok(link),
+    }
 }
 
 async fn api_delete_share(
@@ -724,10 +827,11 @@ async fn api_delete_share(
 async fn api_public_share_json(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
+    Query(query): Query<ShareAccessQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let share = resolve_share_link(&state.scripts_dir, &token)
-        .await
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let pass = extract_share_passcode(&query, &headers);
+    let share = resolve_verified_share(&state, &token, pass).await?;
     let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
@@ -743,6 +847,8 @@ async fn api_public_share_json(
         "title": title,
         "label": share.label,
         "created_at": share.created_at,
+        "expires_unix": share.expires_unix,
+        "has_passcode": share.has_passcode,
         "readonly": true,
         "content": content,
         "laid_out": laid,
@@ -752,10 +858,11 @@ async fn api_public_share_json(
 async fn api_public_share_pdf(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
+    Query(query): Query<ShareAccessQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    let share = resolve_share_link(&state.scripts_dir, &token)
-        .await
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let pass = extract_share_passcode(&query, &headers);
+    let share = resolve_verified_share(&state, &token, pass).await?;
     let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
@@ -776,10 +883,31 @@ async fn api_public_share_pdf(
 async fn serve_public_share_page(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
+    Query(query): Query<ShareAccessQuery>,
+    headers: HeaderMap,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let share = resolve_share_link(&state.scripts_dir, &token)
-        .await
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let pass = extract_share_passcode(&query, &headers);
+    let share = match verify_share_link_access(&state.scripts_dir, &token, pass).await {
+        ShareAccessResult::NotFound => {
+            return Err((StatusCode::NOT_FOUND, "Share link invalid".into()))
+        }
+        ShareAccessResult::Expired => {
+            return Err((StatusCode::GONE, "Share link has expired".into()))
+        }
+        ShareAccessResult::PasscodeRequired => {
+            let prompt_html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Protected Table Read</title></head>
+            <body style="background:#0f1115;color:#e8ecf4;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+              <form method="GET" style="background:#161920;padding:24px 28px;border-radius:10px;border:1px solid #2b313f;display:flex;flex-direction:column;gap:12px;min-width:300px">
+                <h3 style="margin:0">🔒 Protected Table Read</h3>
+                <p style="margin:0;font-size:13px;color:#9aa3b5">Enter the share passcode to view this script.</p>
+                <input name="passcode" type="password" placeholder="Passcode" autofocus style="padding:8px 10px;border-radius:6px;border:1px solid #2b313f;background:#0f1115;color:#fff" />
+                <button type="submit" style="background:#e5a93c;color:#111;border:0;padding:8px 12px;border-radius:6px;font-weight:700;cursor:pointer">Unlock Script</button>
+              </form>
+            </body></html>"#;
+            return Ok(Html(prompt_html.to_string()));
+        }
+        ShareAccessResult::Granted(link) => link,
+    };
     let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
@@ -787,13 +915,18 @@ async fn serve_public_share_page(
         .await
         .map_err(internal_err)?;
     let mut rendered = export_html(&content, LayoutOptions::default());
+    let pdf_q = match pass {
+        Some(pw) => format!("?passcode={}", pw),
+        None => String::new(),
+    };
     let banner = format!(
         r#"<div style="position:sticky;top:0;z-index:20;background:#161920;color:#e8ecf4;padding:10px 20px;display:flex;justify-content:space-between;align-items:center;font-family:system-ui,sans-serif;border-bottom:1px solid #2b313f">
           <div><strong>🎬 md2script Read-Only Share</strong> · {}</div>
-          <a href="/api/share/{}/pdf" style="background:#e5a93c;color:#111;padding:6px 12px;border-radius:5px;text-decoration:none;font-weight:600;font-size:13px">Download PDF</a>
+          <a href="/api/share/{}/pdf{}" style="background:#e5a93c;color:#111;padding:6px 12px;border-radius:5px;text-decoration:none;font-weight:600;font-size:13px">Download PDF</a>
         </div>"#,
         share.label.replace('<', "&lt;"),
-        share.token
+        share.token,
+        pdf_q
     );
     rendered = rendered.replacen("<body>", &format!("<body>{}", banner), 1);
     Ok(Html(rendered))
@@ -1448,7 +1581,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
         None => String::new(),
     };
 
-    let (tx, cur_rev, cur_cursors) = {
+    let (tx, cur_rev, cur_cursors, crdt_snap) = {
         let mut rooms = state.rooms.write().await;
         let room = rooms.entry(room_id.clone()).or_insert_with(|| {
             let (tx, _) = broadcast::channel(128);
@@ -1456,12 +1589,14 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                 tx,
                 revision: 1,
                 content: initial_disk.clone(),
+                crdt: CrdtDoc::from_initial_text(&initial_disk),
                 history: vec![(1, initial_disk)],
                 cursors: HashMap::new(),
             }
         });
         let list: Vec<PeerCursor> = room.cursors.values().cloned().collect();
-        (room.tx.clone(), room.revision, list)
+        let snap = serde_json::to_value(&room.crdt).unwrap_or(serde_json::Value::Null);
+        (room.tx.clone(), room.revision, list, snap)
     };
     let mut rx = tx.subscribe();
 
@@ -1471,6 +1606,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
         "peers": tx.receiver_count(),
         "revision": cur_rev,
         "cursors": cur_cursors,
+        "crdt_state": crdt_snap,
     })
     .to_string();
     let _ = socket.send(Message::Text(welcome.into())).await;
@@ -1497,6 +1633,38 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                             }
 
                             match msg_type {
+                                "crdt_ops" => {
+                                    let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let ops: Vec<CrdtOp> = val
+                                        .get("ops")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default();
+                                    if !ops.is_empty() {
+                                        let payload = {
+                                            let mut rooms = state.rooms.write().await;
+                                            if let Some(room) = rooms.get_mut(&room_id) {
+                                                room.crdt.apply_ops(&ops);
+                                                let next_txt = room.crdt.text();
+                                                room.revision += 1;
+                                                room.content = next_txt.clone();
+                                                room.history.push((room.revision, next_txt));
+                                                if room.history.len() > 36 {
+                                                    room.history.remove(0);
+                                                }
+                                                serde_json::json!({
+                                                    "type": "crdt_ops",
+                                                    "sender": sender,
+                                                    "revision": room.revision,
+                                                    "ops": ops,
+                                                })
+                                                .to_string()
+                                            } else {
+                                                raw_str
+                                            }
+                                        };
+                                        let _ = tx.send(payload);
+                                    }
+                                }
                                 "content_sync" => {
                                     let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let incoming_content = val.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1523,6 +1691,10 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                                     incoming_content
                                                 }
                                             };
+                                            let _ = room.crdt.local_edit_to_text(
+                                                if sender.is_empty() { "server" } else { &sender },
+                                                &next_content,
+                                            );
                                             room.revision += 1;
                                             room.content = next_content.clone();
                                             room.history.push((room.revision, next_content.clone()));
@@ -1696,32 +1868,6 @@ fn infer_script_title(content: &str, fallback: &str) -> String {
         }
     }
     fallback.replace('-', " ")
-}
-
-pub fn sanitize_slug(input: &str) -> String {
-    let plain: String = crate::fountain::parse_inline_spans(input)
-        .into_iter()
-        .map(|s| s.text)
-        .collect();
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in plain.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "screenplay".to_string()
-    } else {
-        out.chars().take(64).collect()
-    }
 }
 
 fn sanitize_filename(input: &str) -> String {

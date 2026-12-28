@@ -135,10 +135,16 @@ pub struct LayoutOptions {
     pub highlight_character: Option<String>,
     #[serde(default)]
     pub lock_pages: bool,
-    #[serde(default)]
+    #[serde(default = "default_true_bool")]
     pub justify_prose: bool,
+    #[serde(default = "default_true_bool")]
+    pub hyphenate_prose: bool,
     #[serde(default)]
     pub custom_pages: Vec<CustomPdfPage>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for LayoutOptions {
@@ -157,7 +163,7 @@ impl Default for LayoutOptions {
             revision_color: None,
             revision_date: None,
             colored_pages: false,
-            changed_pages_only: false,
+            changed_pages_only: bool::default(),
             locked_pages_threshold: None,
             watermark: None,
             only_scenes: Vec::new(),
@@ -165,6 +171,7 @@ impl Default for LayoutOptions {
             highlight_character: None,
             lock_pages: false,
             justify_prose: true,
+            hyphenate_prose: true,
             custom_pages: Vec::new(),
         }
     }
@@ -295,7 +302,9 @@ pub fn glyph_width_thousandths(ch: char, family: FontFamily, bold: bool) -> u16 
             '—' => 1000,
             '–' => 556,
             _ if code < 128 => 556,
-            _ => 580,
+            _ => crate::ttf_img::TrueTypeFont::load_for_style(family, bold, false)
+                .map(|t| t.char_width_thousandths(ch))
+                .unwrap_or(580),
         },
         FontFamily::Times => match ch {
             ' ' | '.' | ',' | ':' | ';' => 250,
@@ -314,7 +323,9 @@ pub fn glyph_width_thousandths(ch: char, family: FontFamily, bold: bool) -> u16 
             '—' => 1000,
             '–' => 500,
             _ if code < 128 => 500,
-            _ => 520,
+            _ => crate::ttf_img::TrueTypeFont::load_for_style(family, bold, false)
+                .map(|t| t.char_width_thousandths(ch))
+                .unwrap_or(520),
         },
     }
 }
@@ -1729,7 +1740,8 @@ fn layout_prose_document(
                     cur_y += leading * 0.8;
                 }
                 let h_sz = if *depth == 1 { base_sz + 4.0 } else { base_sz + 1.5 };
-                ensure_y(&mut body_pages, &mut cur_y, h_sz + leading);
+                // Keep-with-next: never strand a section heading at the bottom without >=2 body lines
+                ensure_y(&mut body_pages, &mut cur_y, h_sz + leading * 2.4);
                 let pnum = body_pages.len();
                 line_to_page.insert(*line, pnum);
                 bookmarks.push(BookmarkEntry {
@@ -1766,7 +1778,7 @@ fn layout_prose_document(
                 if cur_y > top_margin + base_sz + 2.0 {
                     cur_y += leading * 0.7;
                 }
-                ensure_y(&mut body_pages, &mut cur_y, leading * 2.0);
+                ensure_y(&mut body_pages, &mut cur_y, leading * 3.0);
                 let pnum = body_pages.len();
                 line_to_page.insert(*line, pnum);
                 let wrapped = wrap_spans_proportional(
@@ -1821,16 +1833,53 @@ fn layout_prose_document(
                     } else {
                         0.0
                     };
-                    let lines = wrap_spans_proportional_indented(
-                        &spans,
-                        max_measure_pt,
-                        indent,
-                        family,
-                        base_sz,
-                    );
+                    let lines = if !*centered && options.justify_prose {
+                        wrap_spans_knuth_plass(
+                            &spans,
+                            max_measure_pt,
+                            indent,
+                            family,
+                            base_sz,
+                            options.hyphenate_prose,
+                        )
+                    } else {
+                        wrap_spans_proportional_indented(
+                            &spans,
+                            max_measure_pt,
+                            indent,
+                            family,
+                            base_sz,
+                        )
+                    };
                     let line_count = lines.len();
+
+                    // Widow & Orphan Control:
+                    // 1. Orphan prevention: never leave a single opening line of a >=2-line paragraph at page bottom.
+                    // 2. Widow prevention: never leave a single trailing line of a >=4-line paragraph alone at next page top.
+                    let fit_lines = if cur_y + leading <= bottom_limit + 0.01 {
+                        1 + (((bottom_limit - (cur_y + leading)) / leading).floor().max(0.0) as usize)
+                    } else {
+                        0
+                    };
+                    if line_count >= 2 && fit_lines == 1 {
+                        let next_n = body_pages.len() + 1;
+                        body_pages.push(make_prose_page(next_n));
+                        cur_y = top_margin + base_sz;
+                    }
+                    let forced_widow_break = if line_count >= 4 && fit_lines == line_count - 1 {
+                        Some(line_count - 2)
+                    } else {
+                        None
+                    };
+
                     for (l_idx, wline) in lines.into_iter().enumerate() {
-                        ensure_y(&mut body_pages, &mut cur_y, leading);
+                        if forced_widow_break == Some(l_idx) {
+                            let next_n = body_pages.len() + 1;
+                            body_pages.push(make_prose_page(next_n));
+                            cur_y = top_margin + base_sz;
+                        } else {
+                            ensure_y(&mut body_pages, &mut cur_y, leading);
+                        }
                         let sl = *line + s_idx;
                         line_to_page.entry(sl).or_insert(body_pages.len());
                         let x = if *centered {
@@ -2068,6 +2117,312 @@ pub fn wrap_spans_proportional(
     font_size_pt: f32,
 ) -> Vec<Vec<TextSpan>> {
     wrap_spans_proportional_indented(spans, max_width_pt, 0.0, family, font_size_pt)
+}
+
+/// English morphological + VC-CV syllabic soft hyphenator splitting words of >=7 characters
+/// into clean >=3-character syllables for justified book/manuscript typesetting.
+pub fn hyphenate_word(word: &str) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() < 7 {
+        return vec![word.to_string()];
+    }
+    // Strip trailing punctuation so we only hyphenate the alphabetic core
+    let mut lead_end = 0usize;
+    while lead_end < chars.len() && !chars[lead_end].is_alphabetic() {
+        lead_end += 1;
+    }
+    let mut core_end = chars.len();
+    while core_end > lead_end && !chars[core_end - 1].is_alphabetic() {
+        core_end -= 1;
+    }
+    let core_len = core_end.saturating_sub(lead_end);
+    if core_len < 7 || !chars[lead_end..core_end].iter().all(|c| c.is_ascii_alphabetic()) {
+        return vec![word.to_string()];
+    }
+
+    let core_orig: String = chars[lead_end..core_end].iter().collect();
+    let core_low = core_orig.to_ascii_lowercase();
+    let is_v = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+    let has_vowel = |s: &str| s.bytes().any(&is_v);
+
+    let mut cut_points: Vec<usize> = Vec::new();
+    let mut stem_start = 0usize;
+    let mut stem_end = core_low.len();
+
+    for pref in [
+        "electro", "counter", "circum", "under", "inter", "trans", "super", "micro", "multi",
+        "over", "anti", "sub", "pre", "pro", "con", "com", "dis", "mis", "non", "out",
+    ] {
+        if core_low.starts_with(pref) && core_low.len() >= pref.len() + 4 {
+            let rem = &core_low[pref.len()..];
+            if has_vowel(rem) {
+                cut_points.push(pref.len());
+                stem_start = pref.len();
+                break;
+            }
+        }
+    }
+
+    for suf in [
+        "tion", "sion", "ment", "ness", "able", "ible", "ling", "ally", "ence", "ance", "ture",
+        "ward", "less", "ship", "hood", "tory", "mory", "ing",
+    ] {
+        if core_low.ends_with(suf) && stem_end.saturating_sub(stem_start) >= suf.len() + 3 {
+            let cand = core_low.len() - suf.len();
+            if cand >= stem_start + 3 && has_vowel(&core_low[stem_start..cand]) {
+                stem_end = cand;
+                break;
+            }
+        }
+    }
+
+    // Internal VC-CV syllable splits inside `[stem_start..stem_end]`
+    let bytes = core_low.as_bytes();
+    let mut idx = stem_start + 3;
+    while idx + 3 <= stem_end {
+        let prev_has_v = bytes[stem_start..idx].iter().copied().any(&is_v);
+        let next_has_v = bytes[idx..stem_end].iter().copied().any(&is_v);
+        let c_left = !is_v(bytes[idx - 1]);
+        let c_right = !is_v(bytes[idx]);
+        // Do not split common digraphs (`th`, `sh`, `ch`, `ph`, `wh`, `ck`, `qu`, `tr`, `br`, `cr`, `dr`, `gr`, `pr`, `st`)
+        let pair = [bytes[idx - 1], bytes[idx]];
+        let indivisible = matches!(
+            &pair,
+            b"th" | b"sh" | b"ch" | b"ph" | b"wh" | b"ck" | b"qu" | b"tr" | b"br" | b"cr"
+                | b"dr" | b"gr" | b"pr" | b"st" | b"sp" | b"pl" | b"bl" | b"cl" | b"fl" | b"gl"
+        );
+        if prev_has_v && next_has_v && c_left && c_right && !indivisible {
+            cut_points.push(idx);
+            stem_start = idx;
+            idx += 3;
+        } else {
+            idx += 1;
+        }
+    }
+
+    if stem_end < core_low.len() {
+        cut_points.push(stem_end);
+    }
+    cut_points.sort_unstable();
+    cut_points.dedup();
+
+    if cut_points.is_empty() {
+        return vec![word.to_string()];
+    }
+
+    let mut parts = Vec::with_capacity(cut_points.len() + 1);
+    let mut prev = 0usize;
+    for cp in cut_points {
+        let mut piece = String::new();
+        if prev == 0 && lead_end > 0 {
+            piece.extend(&chars[..lead_end]);
+        }
+        piece.push_str(&core_orig[prev..cp]);
+        parts.push(piece);
+        prev = cp;
+    }
+    let mut tail = String::from(&core_orig[prev..]);
+    if core_end < chars.len() {
+        tail.extend(&chars[core_end..]);
+    }
+    parts.push(tail);
+    parts
+}
+
+/// Knuth-Plass dynamic-programming optimal paragraph line breaker with optional syllabic soft hyphenation.
+pub fn wrap_spans_knuth_plass(
+    spans: &[TextSpan],
+    max_width_pt: f32,
+    first_indent_pt: f32,
+    family: FontFamily,
+    font_size_pt: f32,
+    allow_hyphenation: bool,
+) -> Vec<Vec<TextSpan>> {
+    #[derive(Clone)]
+    struct KpChunk {
+        chars: Vec<(char, CharStyle)>,
+        width_pt: f32,
+        hyphen_after: bool, // true if breaking after this chunk requires inserting '-'
+    }
+
+    let mut raw_styled: Vec<(char, CharStyle)> = Vec::new();
+    for s in spans {
+        let st = CharStyle {
+            bold: s.bold,
+            italic: s.italic,
+            underline: s.underline,
+        };
+        for ch in s.text.chars() {
+            raw_styled.push((ch, st));
+        }
+    }
+    if raw_styled.is_empty() {
+        return vec![vec![plain_span("", false, false, false)]];
+    }
+
+    let char_w = |ch: char, bold: bool| -> f32 {
+        (glyph_width_thousandths(ch, family, bold) as f32 / 1000.0) * font_size_pt
+    };
+    let space_w = char_w(' ', false);
+    let hyphen_w = char_w('-', false);
+
+    // Split into whitespace-delimited words, then optionally split words into syllable KpChunks
+    let mut chunks: Vec<KpChunk> = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw_styled.len() {
+        while idx < raw_styled.len() && raw_styled[idx].0 == ' ' {
+            idx += 1;
+        }
+        if idx >= raw_styled.len() {
+            break;
+        }
+        let start = idx;
+        while idx < raw_styled.len() && raw_styled[idx].0 != ' ' {
+            idx += 1;
+        }
+        let word_slice = &raw_styled[start..idx];
+        let uniform_style = word_slice
+            .windows(2)
+            .all(|w| w[0].1 == w[1].1);
+
+        if allow_hyphenation && uniform_style && word_slice.len() >= 7 {
+            let plain_w: String = word_slice.iter().map(|(c, _)| *c).collect();
+            let syllables = hyphenate_word(&plain_w);
+            if syllables.len() > 1 {
+                let st = word_slice[0].1;
+                for (s_i, syl) in syllables.iter().enumerate() {
+                    let sc: Vec<(char, CharStyle)> = syl.chars().map(|c| (c, st)).collect();
+                    let w: f32 = sc.iter().map(|(c, s)| char_w(*c, s.bold)).sum();
+                    chunks.push(KpChunk {
+                        chars: sc,
+                        width_pt: w,
+                        hyphen_after: s_i + 1 < syllables.len(),
+                    });
+                }
+                continue;
+            }
+        }
+
+        let w: f32 = word_slice.iter().map(|(c, s)| char_w(*c, s.bold)).sum();
+        chunks.push(KpChunk {
+            chars: word_slice.to_vec(),
+            width_pt: w,
+            hyphen_after: false,
+        });
+    }
+
+    let n = chunks.len();
+    if n == 0 {
+        return vec![vec![plain_span("", false, false, false)]];
+    }
+
+    // DP: dp[i] = optimal badness for chunks[0..i]
+    let mut dp = vec![f64::INFINITY; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    dp[0] = 0.0;
+
+    for start in 0..n {
+        if !dp[start].is_finite() {
+            continue;
+        }
+        let budget = (max_width_pt - if start == 0 { first_indent_pt } else { 0.0 }).max(48.0);
+        let prev_was_hyphen = start > 0 && chunks[start - 1].hyphen_after;
+
+        let mut acc_w = 0.0_f32;
+        let mut spaces_in_line = 0usize;
+
+        for end in (start + 1)..=n {
+            if end > start + 1 && !chunks[end - 2].hyphen_after {
+                acc_w += space_w;
+                spaces_in_line += 1;
+            }
+            acc_w += chunks[end - 1].width_pt;
+            let needs_hyphen = chunks[end - 1].hyphen_after && end < n;
+            let line_w = acc_w + if needs_hyphen { hyphen_w } else { 0.0 };
+
+            if line_w > budget && end > start + 1 {
+                break;
+            }
+
+            let is_last_line = end == n;
+            let slack = (budget - line_w).max(0.0);
+            let cost = if line_w > budget {
+                // Single overlong word fallback
+                1_000_000.0 + ((line_w - budget) as f64) * 1000.0
+            } else if is_last_line {
+                // Last line is ragged-right: zero slack cost, slight penalty only for 1-word runt lines
+                if n > 4 && line_w < budget * 0.14 {
+                    120.0
+                } else {
+                    0.0
+                }
+            } else {
+                let stretch_cap = (spaces_in_line.max(1) as f32 * space_w * 0.9).max(8.0);
+                let ratio = (slack / stretch_cap) as f64;
+                let mut c = ratio * ratio * ratio * 100.0;
+                if spaces_in_line == 0 {
+                    c += 5000.0;
+                }
+                if needs_hyphen {
+                    c += 75.0;
+                    if prev_was_hyphen {
+                        c += 220.0;
+                    }
+                }
+                c
+            };
+
+            let cand = dp[start] + cost;
+            if cand < dp[end] {
+                dp[end] = cand;
+                prev[end] = start;
+            }
+        }
+    }
+
+    // Reconstruct optimal line ranges
+    let mut ranges = Vec::new();
+    let mut cur = n;
+    while cur > 0 {
+        let p = prev[cur];
+        ranges.push((p, cur));
+        cur = p;
+    }
+    ranges.reverse();
+
+    let mut out_lines = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        let mut line_chars: Vec<(char, CharStyle)> = Vec::new();
+        for k in s..e {
+            if k > s && !chunks[k - 1].hyphen_after {
+                let sp_style = chunks[k - 1]
+                    .chars
+                    .last()
+                    .map(|(_, st)| *st)
+                    .unwrap_or(CharStyle {
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                    });
+                line_chars.push((' ', sp_style));
+            }
+            line_chars.extend_from_slice(&chunks[k].chars);
+        }
+        if chunks[e - 1].hyphen_after && e < n {
+            let hy_style = chunks[e - 1]
+                .chars
+                .last()
+                .map(|(_, st)| *st)
+                .unwrap_or(CharStyle {
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                });
+            line_chars.push(('-', hy_style));
+        }
+        out_lines.push(coalesce_styled_chars(&line_chars));
+    }
+    out_lines
 }
 
 fn wrap_spans_proportional_indented(

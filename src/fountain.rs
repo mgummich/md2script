@@ -1457,6 +1457,32 @@ fn to_title_case(s: &str) -> String {
         .join(" ")
 }
 
+pub fn sanitize_slug(input: &str) -> String {
+    let plain: String = parse_inline_spans(input)
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in plain.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "screenplay".to_string()
+    } else {
+        out.chars().take(64).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

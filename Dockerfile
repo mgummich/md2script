@@ -7,7 +7,7 @@ COPY web ./web
 RUN cargo build --release
 
 FROM alpine:3.20
-RUN apk add --no-cache git ca-certificates
+RUN apk add --no-cache git ca-certificates font-liberation font-dejavu poppler-utils
 WORKDIR /app
 COPY --from=builder /app/target/release/md2script /usr/local/bin/md2script
 COPY web ./web

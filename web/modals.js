@@ -1,3 +1,5 @@
+import { wasmLookupOffline } from "./wasm_client.js";
+
 let _fetch = (...args) => window.fetch(...args);
 export function setApiFetch(fn) {
   if (typeof fn === "function") _fetch = fn;
@@ -148,8 +150,13 @@ export function openLookupModal(initialWord, onInsertWord) {
           out.innerHTML = `<div class="outline-empty">Enter any English word to inspect definitions, stronger action verbs, synonyms, antonyms, and rhymes offline.</div>`;
           return;
         }
-        const res = await _fetch(`/api/lookup?q=${encodeURIComponent(q)}`);
-        const d = await res.json();
+        let d = null;
+        try {
+          const res = await _fetch(`/api/lookup?q=${encodeURIComponent(q)}`);
+          if (res.ok) d = await res.json();
+        } catch (_) {}
+        if (!d) d = await wasmLookupOffline(q);
+        if (!d) return;
         out.innerHTML = renderLookupResultHtml(d);
         out.querySelectorAll("[data-ins-word]").forEach((btn) => {
           btn.addEventListener("click", () => {
@@ -608,6 +615,7 @@ export async function openProductionModal(ctx) {
           </div>
           <div class="inline-btns" style="margin-top:4px">
             <button class="chip-btn" data-compare="${esc(s.id)}">${ctx.compareSnapshotId === s.id ? "✓ Comparing (*)" : "Compare (* stars)"}</button>
+            <button class="chip-btn" data-diff="${esc(s.id)}">Side-by-Side Diff</button>
             <button class="chip-btn" data-restore="${esc(s.id)}">Restore Draft</button>
           </div>
         </div>`
@@ -658,6 +666,15 @@ export async function openProductionModal(ctx) {
         btn.addEventListener("click", () => {
           ctx.onSetCompareSnapshot(btn.dataset.compare);
           closeModal();
+        })
+      );
+      body.querySelectorAll("[data-diff]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const r = await _fetch(`/api/scripts/${encodeURIComponent(ctx.scriptId)}/snapshots/${encodeURIComponent(btn.dataset.diff)}`);
+          if (r.ok) {
+            const snap = await r.json();
+            openVisualDiffModal(snap.label, snap.content, ctx.content, ctx.onJumpToLine);
+          }
         })
       );
       body.querySelectorAll("[data-restore]").forEach((btn) =>
@@ -913,19 +930,21 @@ export function openCommandPalette(actions) {
         // Live Highland-style inline word lookup whenever user types a word!
         const cleanWord = rawQ.replace(/^\//, "").trim();
         if (cleanWord.length >= 2 && /^[a-zA-Z]+$/.test(cleanWord)) {
-          const r = await _fetch(`/api/lookup?q=${encodeURIComponent(cleanWord)}`);
-          if (r.ok) {
-            const d = await r.json();
-            if (d.definition || d.synonyms?.length || d.rhymes?.length) {
-              inlineBox.innerHTML = renderLookupResultHtml(d);
-              inlineBox.querySelectorAll("[data-ins-word]").forEach((btn) =>
-                btn.addEventListener("click", () => {
-                  actions.insertWord(btn.dataset.insWord);
-                  closeModal();
-                })
-              );
-              return;
-            }
+          let d = null;
+          try {
+            const r = await _fetch(`/api/lookup?q=${encodeURIComponent(cleanWord)}`);
+            if (r.ok) d = await r.json();
+          } catch (_) {}
+          if (!d) d = await wasmLookupOffline(cleanWord);
+          if (d && (d.definition || d.synonyms?.length || d.rhymes?.length)) {
+            inlineBox.innerHTML = renderLookupResultHtml(d);
+            inlineBox.querySelectorAll("[data-ins-word]").forEach((btn) =>
+              btn.addEventListener("click", () => {
+                actions.insertWord(btn.dataset.insWord);
+                closeModal();
+              })
+            );
+            return;
           }
         }
         inlineBox.innerHTML = "";
@@ -1021,15 +1040,22 @@ export async function openUsersAndSharesModal(ctx) {
         <div class="item-card-desc">Create read-only table-read URLs for <strong>${esc(ctx.scriptId)}</strong> or configure multi-user workspace accounts.</div>
       </div>
 
-      <div class="subhead">Read-Only Table Read Share Links</div>
+      <div class="subhead">Read-Only Table Read Share Links (Expiring &amp; Passcode-Protected)</div>
       <div class="modal-filter-row">
-        <input id="shr-label" class="input-compact" placeholder="Link label (e.g. Cast Table Read / Producer Draft)" value="Table Read Share" />
-        <button id="shr-create" class="btn btn-primary">+ Create Share Link</button>
+        <input id="shr-label" class="input-compact" placeholder="Link label (e.g. Cast Table Read)" value="Table Read Share" style="width:155px" />
+        <select id="shr-ttl" class="zoom-select" title="Link Expiration">
+          <option value="0" selected>Never Expires</option>
+          <option value="24">Expires in 24h</option>
+          <option value="168">Expires in 7d</option>
+          <option value="720">Expires in 30d</option>
+        </select>
+        <input id="shr-pass" type="password" class="input-compact" placeholder="Optional passcode" style="width:125px" />
+        <button id="shr-create" class="btn btn-primary">+ Create</button>
       </div>
       <div id="shr-list" class="card-list" style="max-height:150px;overflow:auto"></div>
 
       <hr class="popover-hr" />
-      <div class="subhead">Multi-User Accounts (SHA-256 Salted Auth)</div>
+      <div class="subhead">Multi-User Accounts (Argon2id + Persistent Expiring Sessions)</div>
       <div class="modal-filter-row">
         <input id="usr-name" class="input-compact" placeholder="Username" style="width:120px" />
         <input id="usr-pass" type="password" class="input-compact" placeholder="Password (4+ chars)" style="width:140px" />
@@ -1055,10 +1081,14 @@ export async function openUsersAndSharesModal(ctx) {
         shrList.innerHTML = shares
           .map((s) => {
             const url = `${location.origin}/share/${s.token}`;
+            const expBadge = s.expires_unix
+              ? `<span class="page-pill">⏱ ${new Date(s.expires_unix * 1000).toLocaleDateString()}</span>`
+              : "";
+            const passBadge = s.has_passcode ? `<span class="item-card-cat">🔒 Passcode</span>` : "";
             return `
             <div class="item-card">
               <div class="item-card-top">
-                <span class="item-card-title">${esc(s.label)}</span>
+                <span class="item-card-title">${esc(s.label)} ${passBadge} ${expBadge}</span>
                 <div class="inline-btns">
                   <button class="chip-btn" data-copy-url="${esc(url)}">Copy URL</button>
                   <a class="chip-btn" href="${esc(url)}" target="_blank" rel="noopener" style="text-decoration:none">Open</a>
@@ -1116,14 +1146,21 @@ export async function openUsersAndSharesModal(ctx) {
       body.querySelector("#shr-create").addEventListener("click", async () => {
         await ctx.ensureSaved();
         const label = body.querySelector("#shr-label").value.trim() || "Table Read Share";
+        const ttlHours = Number(body.querySelector("#shr-ttl").value) || 0;
+        const passcode = body.querySelector("#shr-pass").value.trim();
         const r = await _fetch(`/api/scripts/${encodeURIComponent(ctx.scriptId)}/shares`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ label }),
+          body: JSON.stringify({
+            label,
+            ttl_hours: ttlHours > 0 ? ttlHours : null,
+            passcode: passcode || null,
+          }),
         });
         if (r.ok) {
           const created = await r.json();
           shares.unshift(created);
+          body.querySelector("#shr-pass").value = "";
           drawShares();
           ctx.toast("Created read-only share link");
         } else {
@@ -1175,6 +1212,226 @@ export async function openUsersAndSharesModal(ctx) {
       });
     }
   );
+}
+
+/* 12. SIDE-BY-SIDE & WORD-LEVEL VISUAL DRAFT DIFF */
+export function openVisualDiffModal(baseLabel, baseText, currentText, onJumpToLine) {
+  const rows = computeSplitDiffRows(baseText || "", currentText || "");
+  const added = rows.filter((r) => r.kind === "add").length;
+  const removed = rows.filter((r) => r.kind === "del").length;
+  const modified = rows.filter((r) => r.kind === "mod").length;
+  let onlyChanges = true;
+
+  showModal(
+    `Visual Draft Diff — ${baseLabel} vs. Current Draft`,
+    `
+    <div class="modal-stack diff-modal-wrap">
+      <div class="diff-summary-bar">
+        <div>
+          <strong style="color:#77eba3">+${added} added</strong> ·
+          <strong style="color:#ff8585">−${removed} removed</strong> ·
+          <strong style="color:#e5a93c">~${modified} modified lines</strong>
+        </div>
+        <div class="inline-btns">
+          <label class="popover-check"><input type="checkbox" id="diff-only-chg" checked /><span>Changed Hunks Only (±2 context)</span></label>
+        </div>
+      </div>
+      <div id="diff-container" class="diff-scroll"></div>
+    </div>
+    `,
+    (body) => {
+      const box = body.querySelector("#diff-container");
+      const cb = body.querySelector("#diff-only-chg");
+
+      const draw = () => {
+        const keep = new Array(rows.length).fill(!onlyChanges);
+        if (onlyChanges) {
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i].kind !== "eq") {
+              for (let k = Math.max(0, i - 2); k <= Math.min(rows.length - 1, i + 2); k++) {
+                keep[k] = true;
+              }
+            }
+          }
+        }
+        const visible = [];
+        let skipped = false;
+        for (let i = 0; i < rows.length; i++) {
+          if (!keep[i]) {
+            skipped = true;
+            continue;
+          }
+          if (skipped && visible.length) {
+            visible.push(`<div class="diff-row-split"><div class="diff-cell"><span class="diff-ln">···</span></div><div class="diff-cell"><span class="diff-ln">···</span></div></div>`);
+          }
+          skipped = false;
+          const r = rows[i];
+          const leftCls = r.kind === "del" ? " diff-del" : r.kind === "mod" ? " diff-mod" : "";
+          const rightCls = r.kind === "add" ? " diff-add" : r.kind === "mod" ? " diff-mod" : "";
+          const jumpAttr = r.newLn ? ` data-jump-ln="${r.newLn}" title="Click to jump to Ln ${r.newLn}"` : "";
+          visible.push(`
+            <div class="diff-row-split">
+              <div class="diff-cell${leftCls}"><span class="diff-ln">${r.oldLn || ""}</span><span>${r.leftHtml}</span></div>
+              <div class="diff-cell${rightCls}"${jumpAttr}><span class="diff-ln">${r.newLn || ""}</span><span>${r.rightHtml}</span></div>
+            </div>`);
+        }
+        box.innerHTML = visible.length
+          ? visible.join("")
+          : `<div class="outline-empty" style="padding:20px">Drafts are identical — zero line differences.</div>`;
+
+        box.querySelectorAll("[data-jump-ln]").forEach((cell) =>
+          cell.addEventListener("click", () => {
+            const ln = Number(cell.dataset.jumpLn);
+            closeModal();
+            if (onJumpToLine && ln) onJumpToLine(ln);
+          })
+        );
+      };
+
+      cb.addEventListener("change", () => {
+        onlyChanges = cb.checked;
+        draw();
+      });
+      draw();
+    }
+  );
+}
+
+function computeSplitDiffRows(oldText, newText) {
+  const a = oldText.replace(/\r\n/g, "\n").split("\n");
+  const b = newText.replace(/\r\n/g, "\n").split("\n");
+  const n = a.length;
+  const m = b.length;
+
+  let pre = 0;
+  while (pre < n && pre < m && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (pre + suf < n && pre + suf < m && a[n - 1 - suf] === b[m - 1 - suf]) suf++;
+
+  const rows = [];
+  for (let i = 0; i < pre; i++) {
+    const h = esc(a[i]);
+    rows.push({ kind: "eq", oldLn: i + 1, newLn: i + 1, leftHtml: h, rightHtml: h });
+  }
+
+  const sa = a.slice(pre, n - suf);
+  const sb = b.slice(pre, m - suf);
+  const la = sa.length;
+  const lb = sb.length;
+
+  if (la > 0 || lb > 0) {
+    // Bounded LCS over middle window
+    const ops = [];
+    if (la * lb <= 400_000) {
+      const stride = lb + 1;
+      const dp = new Uint32Array((la + 1) * stride);
+      for (let i = la - 1; i >= 0; i--) {
+        for (let j = lb - 1; j >= 0; j--) {
+          dp[i * stride + j] =
+            sa[i] === sb[j]
+              ? dp[(i + 1) * stride + j + 1] + 1
+              : Math.max(dp[(i + 1) * stride + j], dp[i * stride + j + 1]);
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < la || j < lb) {
+        if (i < la && j < lb && sa[i] === sb[j]) {
+          ops.push({ t: "eq", oi: pre + i + 1, ni: pre + j + 1, ot: sa[i], nt: sb[j] });
+          i++;
+          j++;
+        } else if (i < la && (j >= lb || dp[(i + 1) * stride + j] >= dp[i * stride + j + 1])) {
+          ops.push({ t: "del", oi: pre + i + 1, ot: sa[i] });
+          i++;
+        } else {
+          ops.push({ t: "add", ni: pre + j + 1, nt: sb[j] });
+          j++;
+        }
+      }
+    } else {
+      const maxL = Math.max(la, lb);
+      for (let k = 0; k < maxL; k++) {
+        if (k < la) ops.push({ t: "del", oi: pre + k + 1, ot: sa[k] });
+        if (k < lb) ops.push({ t: "add", ni: pre + k + 1, nt: sb[k] });
+      }
+    }
+
+    // Pair adjacent del + add hunks into side-by-side word-diffed 'mod' rows
+    let idx = 0;
+    while (idx < ops.length) {
+      if (ops[idx].t === "eq") {
+        const h = esc(ops[idx].ot);
+        rows.push({ kind: "eq", oldLn: ops[idx].oi, newLn: ops[idx].ni, leftHtml: h, rightHtml: h });
+        idx++;
+        continue;
+      }
+      const dels = [];
+      const adds = [];
+      while (idx < ops.length && ops[idx].t === "del") dels.push(ops[idx++]);
+      while (idx < ops.length && ops[idx].t === "add") adds.push(ops[idx++]);
+      const pairCount = Math.max(dels.length, adds.length);
+      for (let p = 0; p < pairCount; p++) {
+        const d = dels[p];
+        const ad = adds[p];
+        if (d && ad) {
+          const [lh, rh] = diffWordsPairHtml(d.ot, ad.nt);
+          rows.push({ kind: "mod", oldLn: d.oi, newLn: ad.ni, leftHtml: lh, rightHtml: rh });
+        } else if (d) {
+          rows.push({ kind: "del", oldLn: d.oi, newLn: null, leftHtml: `<del class="diff-w-del">${esc(d.ot)}</del>`, rightHtml: "" });
+        } else if (ad) {
+          rows.push({ kind: "add", oldLn: null, newLn: ad.ni, leftHtml: "", rightHtml: `<ins class="diff-w-add">${esc(ad.nt)}</ins>` });
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < suf; i++) {
+    const oi = n - suf + i + 1;
+    const ni = m - suf + i + 1;
+    const h = esc(a[n - suf + i]);
+    rows.push({ kind: "eq", oldLn: oi, newLn: ni, leftHtml: h, rightHtml: h });
+  }
+  return rows;
+}
+
+function diffWordsPairHtml(oldLine, newLine) {
+  const tokA = oldLine.split(/(\s+)/);
+  const tokB = newLine.split(/(\s+)/);
+  const la = tokA.length;
+  const lb = tokB.length;
+  if (la * lb > 25000) {
+    return [`<del class="diff-w-del">${esc(oldLine)}</del>`, `<ins class="diff-w-add">${esc(newLine)}</ins>`];
+  }
+  const stride = lb + 1;
+  const dp = new Uint16Array((la + 1) * stride);
+  for (let i = la - 1; i >= 0; i--) {
+    for (let j = lb - 1; j >= 0; j--) {
+      dp[i * stride + j] =
+        tokA[i] === tokB[j]
+          ? dp[(i + 1) * stride + j + 1] + 1
+          : Math.max(dp[(i + 1) * stride + j], dp[i * stride + j + 1]);
+    }
+  }
+  let left = "";
+  let right = "";
+  let i = 0;
+  let j = 0;
+  while (i < la || j < lb) {
+    if (i < la && j < lb && tokA[i] === tokB[j]) {
+      const e = esc(tokA[i]);
+      left += e;
+      right += e;
+      i++;
+      j++;
+    } else if (i < la && (j >= lb || dp[(i + 1) * stride + j] >= dp[i * stride + j + 1])) {
+      left += /^\s+$/.test(tokA[i]) ? esc(tokA[i]) : `<del class="diff-w-del">${esc(tokA[i])}</del>`;
+      i++;
+    } else {
+      right += /^\s+$/.test(tokB[j]) ? esc(tokB[j]) : `<ins class="diff-w-add">${esc(tokB[j])}</ins>`;
+      j++;
+    }
+  }
+  return [left, right];
 }
 
 function esc(s) {

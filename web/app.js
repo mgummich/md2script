@@ -2,6 +2,8 @@ import { renderCorkboard, formatEighthsJs, resolveTagColor } from "./corkboard.j
 import { renderTimeline } from "./timeline.js";
 import { renderAnalyticsDashboard } from "./analytics.js";
 import { renderOverviewGrid } from "./overview.js";
+import { CrdtClientDoc } from "./crdt_client.js";
+import { preloadWasmEngine, wasmParseOffline, wasmRenderPdfOffline } from "./wasm_client.js";
 import {
   setApiFetch,
   createPluginRegistry,
@@ -102,14 +104,24 @@ const state = {
   sprintEndMs: 0,
   sprintDurationMin: 0,
   sprintStartWords: 0,
-  // WebSocket Co-Editing (3-Way Merge + Remote Cursors)
+  // WebSocket Co-Editing (Character-Level RGA CRDT + 3-Way Merge + Remote Cursors)
   ws: null,
   wsRevision: 1,
+  crdt: new CrdtClientDoc(),
   clientId: Math.random().toString(36).slice(2, 10),
   peerColor: `hsl(${Math.floor(Math.random() * 320 + 20)} 82% 62%)`,
   peerCursors: [],
   cursorBroadcastTimer: null,
   suppressWsBroadcast: false,
+  // Virtualized 60-FPS Page Preview Window
+  virtualPreview: {
+    laid: null,
+    scale: 0.95,
+    wmText: "",
+    shells: [],
+    mounted: new Set(),
+    rafPending: false,
+  },
 };
 
 const els = {
@@ -598,26 +610,38 @@ async function runParse() {
   const options = getLayoutOptions();
   const t0 = performance.now();
   try {
-    const res = await apiFetch("/api/parse", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    let data = null;
+    let engineTag = "Rust";
+    try {
+      const res = await apiFetch("/api/parse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content,
+          options,
+          script_id: state.currentId,
+          compare_snapshot_id: state.compareSnapshotId,
+          character_groups: state.meta.character_groups || {},
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json();
+    } catch (netErr) {
+      data = await wasmParseOffline({
         content,
         options,
-        script_id: state.currentId,
-        compare_snapshot_id: state.compareSnapshotId,
         character_groups: state.meta.character_groups || {},
-      }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+      });
+      if (!data) throw netErr;
+      engineTag = "WASM Offline";
+    }
     const dt = (performance.now() - t0).toFixed(1);
 
     state.laidOut = data;
     state.analytics = data.analytics;
     state.grammar = data.grammar || null;
 
-    els.engineLatency.textContent = `Rust ${dt} ms`;
+    els.engineLatency.textContent = `${engineTag} ${dt} ms`;
     const st = data.stats;
     els.quickMetrics.textContent = `${st.page_count} pg · ~${st.estimated_minutes} min · ${st.scene_count} scn`;
 
@@ -667,90 +691,163 @@ function computePageScale(widthPt) {
   return parseFloat(state.zoomMode) || 0.95;
 }
 
+function buildPageSheetDom(page, scale, wmText) {
+  const sheet = document.createElement("div");
+  const famClass = page.font_family && page.font_family !== "courier" ? ` font-${page.font_family}` : "";
+  sheet.className = `screenplay-page${famClass}${page.paper_tint ? ` tint-${page.paper_tint}` : ""}`;
+  sheet.style.width = `${page.width_pt}px`;
+  sheet.style.height = `${page.height_pt}px`;
+  sheet.style.transform = `scale(${scale})`;
+
+  if (wmText) {
+    const wm = document.createElement("div");
+    wm.className = "page-watermark";
+    wm.textContent = wmText.toUpperCase();
+    sheet.appendChild(wm);
+  }
+
+  for (const img of page.images || []) {
+    const im = document.createElement("img");
+    im.className = "script-img";
+    im.src = img.src;
+    im.alt = img.alt || "";
+    im.style.left = `${img.x_pt}px`;
+    im.style.top = `${img.y_pt}px`;
+    im.style.width = `${img.width_pt}px`;
+    im.style.height = `${img.height_pt}px`;
+    sheet.appendChild(im);
+  }
+
+  for (const run of page.runs) {
+    const div = document.createElement("div");
+    div.className = `script-run role-${run.role}${run.highlighted ? " hl-sides" : ""}${run.justify_width_pt ? " run-justified" : ""}`;
+    div.style.left = `${run.x_pt}px`;
+    div.style.top = `${run.y_pt - (run.font_size_pt || 12) * 0.82}px`;
+    if (run.justify_width_pt) {
+      div.style.width = `${run.justify_width_pt}px`;
+    }
+    if (run.font_size_pt) {
+      div.style.fontSize = `${run.font_size_pt}px`;
+      div.style.lineHeight = `${run.font_size_pt}px`;
+    }
+    if (run.source_line) {
+      div.dataset.line = String(run.source_line);
+      div.title = `Ln ${run.source_line}`;
+    }
+    for (const sp of run.spans) {
+      if (!sp.bold && !sp.italic && !sp.underline) {
+        div.appendChild(document.createTextNode(sp.text));
+      } else {
+        const s = document.createElement("span");
+        if (sp.bold) s.classList.add("sp-b");
+        if (sp.italic) s.classList.add("sp-i");
+        if (sp.underline) s.classList.add("sp-u");
+        s.textContent = sp.text;
+        div.appendChild(s);
+      }
+    }
+    sheet.appendChild(div);
+  }
+
+  const tag = document.createElement("div");
+  tag.className = "page-tag";
+  tag.textContent = page.is_title_page ? "TITLE PAGE" : `PAGE ${page.display_number || page.page_number}`;
+  sheet.appendChild(tag);
+  return sheet;
+}
+
+function ensureVirtualPageMounted(idx) {
+  const vp = state.virtualPreview;
+  if (!vp.laid || idx < 0 || idx >= vp.shells.length || vp.mounted.has(idx)) return;
+  const shell = vp.shells[idx];
+  const page = vp.laid.pages[idx];
+  if (!shell || !page) return;
+  shell.appendChild(buildPageSheetDom(page, vp.scale, vp.wmText));
+  vp.mounted.add(idx);
+}
+
+function syncVirtualizedPreviewPages() {
+  const vp = state.virtualPreview;
+  vp.rafPending = false;
+  if (!vp.laid?.pages?.length || !vp.shells.length) return;
+
+  const total = vp.shells.length;
+  // For short scripts (<= 16 pages), mount all pages directly; for long scripts/novels (50..600+ pages), window ±3 pages!
+  if (total <= 16) {
+    for (let i = 0; i < total; i++) ensureVirtualPageMounted(i);
+    return;
+  }
+
+  const viewTop = els.previewScroll.scrollTop;
+  const viewBottom = viewTop + Math.max(600, els.previewScroll.clientHeight);
+  let firstVis = 0;
+  let lastVis = total - 1;
+  let foundFirst = false;
+
+  for (let i = 0; i < total; i++) {
+    const sh = vp.shells[i];
+    const top = sh.offsetTop;
+    const bot = top + sh.offsetHeight;
+    if (!foundFirst && bot >= viewTop) {
+      firstVis = i;
+      foundFirst = true;
+    }
+    if (top <= viewBottom) {
+      lastVis = i;
+    } else if (foundFirst) {
+      break;
+    }
+  }
+
+  const mountStart = Math.max(0, firstVis - 3);
+  const mountEnd = Math.min(total - 1, lastVis + 3);
+  for (let i = mountStart; i <= mountEnd; i++) {
+    ensureVirtualPageMounted(i);
+  }
+
+  // Unmount distant pages outside ±6 buffer to keep DOM lightweight at 60 FPS
+  for (const mountedIdx of Array.from(vp.mounted)) {
+    if (mountedIdx < firstVis - 6 || mountedIdx > lastVis + 6) {
+      const sh = vp.shells[mountedIdx];
+      if (sh) sh.innerHTML = "";
+      vp.mounted.delete(mountedIdx);
+    }
+  }
+}
+
 function renderPreviewPages(laid) {
   if (!laid?.pages?.length) {
     els.previewPages.innerHTML = "";
+    state.virtualPreview = { laid: null, scale: 0.95, wmText: "", shells: [], mounted: new Set(), rafPending: false };
     return;
   }
   const scale = computePageScale(laid.pages[0].width_pt);
   const wmText = laid.options?.watermark || "";
   const frag = document.createDocumentFragment();
+  const shells = new Array(laid.pages.length);
 
   laid.pages.forEach((page, idx) => {
     const shell = document.createElement("div");
     shell.className = "page-shell";
     shell.dataset.pageNumber = String(page.page_number);
+    shell.dataset.pageIdx = String(idx);
     shell.style.width = `${Math.round(page.width_pt * scale)}px`;
     shell.style.height = `${Math.round(page.height_pt * scale)}px`;
-
-    const sheet = document.createElement("div");
-    const famClass = page.font_family && page.font_family !== "courier" ? ` font-${page.font_family}` : "";
-    sheet.className = `screenplay-page${famClass}${page.paper_tint ? ` tint-${page.paper_tint}` : ""}`;
-    sheet.style.width = `${page.width_pt}px`;
-    sheet.style.height = `${page.height_pt}px`;
-    sheet.style.transform = `scale(${scale})`;
-
-    if (wmText) {
-      const wm = document.createElement("div");
-      wm.className = "page-watermark";
-      wm.textContent = wmText.toUpperCase();
-      sheet.appendChild(wm);
-    }
-
-    for (const img of page.images || []) {
-      const im = document.createElement("img");
-      im.className = "script-img";
-      im.src = img.src;
-      im.alt = img.alt || "";
-      im.style.left = `${img.x_pt}px`;
-      im.style.top = `${img.y_pt}px`;
-      im.style.width = `${img.width_pt}px`;
-      im.style.height = `${img.height_pt}px`;
-      sheet.appendChild(im);
-    }
-
-    for (const run of page.runs) {
-      const div = document.createElement("div");
-      div.className = `script-run role-${run.role}${run.highlighted ? " hl-sides" : ""}${run.justify_width_pt ? " run-justified" : ""}`;
-      div.style.left = `${run.x_pt}px`;
-      div.style.top = `${run.y_pt - (run.font_size_pt || 12) * 0.82}px`;
-      if (run.justify_width_pt) {
-        div.style.width = `${run.justify_width_pt}px`;
-      }
-      if (run.font_size_pt) {
-        div.style.fontSize = `${run.font_size_pt}px`;
-        div.style.lineHeight = `${run.font_size_pt}px`;
-      }
-      if (run.source_line) {
-        div.dataset.line = String(run.source_line);
-        div.title = `Ln ${run.source_line}`;
-      }
-      for (const sp of run.spans) {
-        if (!sp.bold && !sp.italic && !sp.underline) {
-          div.appendChild(document.createTextNode(sp.text));
-        } else {
-          const s = document.createElement("span");
-          if (sp.bold) s.classList.add("sp-b");
-          if (sp.italic) s.classList.add("sp-i");
-          if (sp.underline) s.classList.add("sp-u");
-          s.textContent = sp.text;
-          div.appendChild(s);
-        }
-      }
-      sheet.appendChild(div);
-    }
-
-    const tag = document.createElement("div");
-    tag.className = "page-tag";
-    tag.textContent = page.is_title_page ? "TITLE PAGE" : `PAGE ${page.display_number || page.page_number}`;
-    sheet.appendChild(tag);
-
-    shell.appendChild(sheet);
+    shells[idx] = shell;
     frag.appendChild(shell);
   });
 
   els.previewPages.innerHTML = "";
   els.previewPages.appendChild(frag);
+  state.virtualPreview = {
+    laid,
+    scale,
+    wmText,
+    shells,
+    mounted: new Set(),
+    rafPending: false,
+  };
+  syncVirtualizedPreviewPages();
   updatePreviewPageIndicator();
 }
 
@@ -1207,6 +1304,17 @@ function jumpToLineAndPreview(lineNo, pageNo) {
   }
   updateCursorStatus();
 
+  // Ensure target virtualized page is mounted before querying `.script-run[data-line]`
+  if (state.laidOut?.pages) {
+    let targetIdx = state.laidOut.pages.findIndex((p) =>
+      p.runs?.some((r) => r.source_line === clamped)
+    );
+    if (targetIdx === -1 && pageNo) {
+      targetIdx = state.laidOut.pages.findIndex((p) => p.page_number === pageNo);
+    }
+    if (targetIdx >= 0) ensureVirtualPageMounted(targetIdx);
+  }
+
   const runEl = els.previewPages.querySelector(`.script-run[data-line="${clamped}"]`);
   if (runEl) {
     const shell = runEl.closest(".page-shell");
@@ -1550,6 +1658,22 @@ function openFindBar(focusReplace = false) {
   (focusReplace ? els.replaceInput : els.findInput).select();
 }
 
+function emitCrdtDeltaForCurrentText() {
+  const ops = state.crdt.localEditToText(state.clientId, els.editor.value);
+  if (!ops.length) return;
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(
+      JSON.stringify({
+        type: "crdt_ops",
+        sender: state.clientId,
+        ops,
+      })
+    );
+  } else {
+    state.crdt.queueOfflineOps(ops);
+  }
+}
+
 function onEditorMutated(broadcast = true) {
   setDirty(true);
   stashCrashDraftAndScheduleAutosave();
@@ -1558,12 +1682,7 @@ function onEditorMutated(broadcast = true) {
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse();
   if (broadcast && !state.suppressWsBroadcast) {
-    broadcastWs({
-      type: "content_sync",
-      sender: state.clientId,
-      base_revision: state.wsRevision,
-      content: els.editor.value,
-    });
+    emitCrdtDeltaForCurrentText();
   }
 }
 
@@ -1572,6 +1691,9 @@ function updateEditorContent(newText, markDirty = true, broadcast = true) {
     pushUndoSnapshot();
   }
   els.editor.value = newText;
+  if (!markDirty && !broadcast) {
+    state.crdt.fromInitialText(newText);
+  }
   if (markDirty) {
     setDirty(true);
     stashCrashDraftAndScheduleAutosave();
@@ -1581,12 +1703,7 @@ function updateEditorContent(newText, markDirty = true, broadcast = true) {
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse(true);
   if (broadcast && markDirty && !state.suppressWsBroadcast) {
-    broadcastWs({
-      type: "content_sync",
-      sender: state.clientId,
-      base_revision: state.wsRevision,
-      content: newText,
-    });
+    emitCrdtDeltaForCurrentText();
   }
 }
 
@@ -1827,21 +1944,37 @@ async function exportFormat(fmt, extraRecipients = []) {
       ? `/api/export/pdf${inlineTab ? "?disposition=inline" : ""}`
       : `/api/export/${encodeURIComponent(fmt)}`;
 
-  const res = await apiFetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      content: els.editor.value,
-      filename,
-      options: getLayoutOptions(),
-      script_id: state.currentId,
-      compare_snapshot_id: state.compareSnapshotId,
-      recipients: extraRecipients,
-      shelf_json: JSON.stringify(state.meta.shelf || []),
-    }),
-  });
-  if (!res.ok) return showToast("Export failed");
-  const blob = await res.blob();
+  let blob = null;
+  let usedOfflineWasm = false;
+  try {
+    const res = await apiFetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: els.editor.value,
+        filename,
+        options: getLayoutOptions(),
+        script_id: state.currentId,
+        compare_snapshot_id: state.compareSnapshotId,
+        recipients: extraRecipients,
+        shelf_json: JSON.stringify(state.meta.shelf || []),
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    blob = await res.blob();
+  } catch (_) {
+    if (fmt === "pdf" || inlineTab) {
+      const pdfBytes = await wasmRenderPdfOffline({
+        content: els.editor.value,
+        options: getLayoutOptions(),
+      });
+      if (pdfBytes) {
+        blob = new Blob([pdfBytes], { type: "application/pdf" });
+        usedOfflineWasm = true;
+      }
+    }
+  }
+  if (!blob) return showToast("Export failed");
   if (inlineTab) {
     window.open(URL.createObjectURL(blob), "_blank", "noopener");
   } else {
@@ -1857,7 +1990,9 @@ async function exportFormat(fmt, extraRecipients = []) {
       "watermark-batch": "watermarked-batch.zip",
     };
     downloadBlob(blob, `${filename}.${extMap[fmt] || fmt}`);
-    showToast(`Exported ${filename}.${extMap[fmt] || fmt}`);
+    showToast(
+      `Exported ${filename}.${extMap[fmt] || fmt}${usedOfflineWasm ? " (Offline Rust WASM)" : ""}`
+    );
   }
 }
 
@@ -1948,21 +2083,56 @@ function connectWsRoom(scriptId) {
           const n = Math.max(1, msg.peers || 1);
           state.wsRevision = msg.revision || 1;
           state.peerCursors = (msg.cursors || []).filter((c) => c.client_id !== state.clientId);
+          if (msg.crdt_state) {
+            const queued = state.crdt.drainOfflineOps();
+            state.crdt.loadSnapshot(msg.crdt_state);
+            if (queued.length) {
+              state.crdt.applyOps(queued);
+              ws.send(JSON.stringify({ type: "crdt_ops", sender: state.clientId, ops: queued }));
+              state.suppressWsBroadcast = true;
+              els.editor.value = state.crdt.text();
+              state.suppressWsBroadcast = false;
+              scheduleParse();
+            }
+          }
           els.collabPill.textContent = `● ${n}`;
-          els.collabPill.title = `${n} writer(s) connected to ${scriptId}`;
+          els.collabPill.title = `${n} writer(s) connected to ${scriptId} (CRDT live)`;
           renderSyntaxHighlight(els.editor.value, state.activeLine);
         } else if (msg.type === "peers") {
           const n = Math.max(1, msg.peers || 1);
           els.collabPill.textContent = `● ${n}`;
-          els.collabPill.title = `${n} writer(s) connected to ${scriptId}`;
+          els.collabPill.title = `${n} writer(s) connected to ${scriptId} (CRDT live)`;
         } else if (msg.type === "cursors") {
           state.peerCursors = (msg.cursors || []).filter((c) => c.client_id !== state.clientId);
           renderSyntaxHighlight(els.editor.value, state.activeLine);
+        } else if (msg.type === "crdt_ops") {
+          if (msg.revision) state.wsRevision = msg.revision;
+          if (msg.sender !== state.clientId && msg.ops?.length) {
+            const prevText = els.editor.value;
+            const prevPos = els.editor.selectionStart || 0;
+            state.crdt.applyOps(msg.ops);
+            const nextText = state.crdt.text();
+            if (nextText !== prevText) {
+              // Preserve local caret when remote character ops happen above cursor
+              let pre = 0;
+              while (pre < prevText.length && pre < nextText.length && prevText[pre] === nextText[pre]) pre++;
+              const delta = nextText.length - prevText.length;
+              const nextPos = pre < prevPos ? Math.max(pre, Math.min(nextText.length, prevPos + delta)) : Math.min(nextText.length, prevPos);
+              state.suppressWsBroadcast = true;
+              els.editor.value = nextText;
+              els.editor.setSelectionRange(nextPos, nextPos);
+              updateCursorStatus();
+              renderSyntaxHighlight(nextText, state.activeLine);
+              scheduleParse();
+              state.suppressWsBroadcast = false;
+            }
+          }
         } else if (msg.type === "content_sync") {
           if (msg.revision) state.wsRevision = msg.revision;
           if (msg.sender !== state.clientId || msg.merged) {
             const pos = els.editor.selectionStart;
             state.suppressWsBroadcast = true;
+            state.crdt.fromInitialText(msg.content);
             els.editor.value = msg.content;
             updateCursorStatus();
             renderSyntaxHighlight(msg.content, state.activeLine);
@@ -2148,6 +2318,7 @@ function getPaletteActions() {
           updateEditorContent(txt, true);
           showToast(`Restored snapshot: ${lbl}`);
         },
+        onJumpToLine: (ln) => jumpToLineAndPreview(ln),
         onExportBatchWatermarks: (recipients) => exportFormat("watermark-batch", recipients),
       }),
     openSides: () =>
@@ -2262,7 +2433,13 @@ function bindEvents() {
     const run = e.target.closest(".script-run[data-line]");
     if (run) jumpToLineAndPreview(Number(run.dataset.line));
   });
-  els.previewScroll.addEventListener("scroll", updatePreviewPageIndicator);
+  els.previewScroll.addEventListener("scroll", () => {
+    updatePreviewPageIndicator();
+    if (!state.virtualPreview.rafPending) {
+      state.virtualPreview.rafPending = true;
+      requestAnimationFrame(syncVirtualizedPreviewPages);
+    }
+  });
 
   // Topbar view switcher & timeline toggle
   document.querySelectorAll(".view-btn").forEach((btn) =>
@@ -2608,6 +2785,7 @@ async function init() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
+  preloadWasmEngine();
 
   renderFountainGuide();
   bindEvents();

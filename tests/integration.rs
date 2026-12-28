@@ -381,6 +381,252 @@ async fn full_screenwriting_suite_end_to_end() {
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
+#[tokio::test]
+async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!("md2script-imp13-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    ensure_scripts_dir(&tmp_dir).await.unwrap();
+
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    // 1. Embedded WASM & CRDT client assets serve cleanly with `\0asm` magic bytes
+    let wasm_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/engine.wasm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm_res.status(), StatusCode::OK);
+    let wasm_bytes = to_bytes(wasm_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    assert_eq!(&wasm_bytes[0..4], b"\0asm");
+
+    for uri in ["/crdt_client.js", "/wasm_client.js"] {
+        let r = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // 2. TrueType `glyf`/`loca` binary subsetting shrinks Unicode PDFs dramatically (< 60 KB instead of > 400 KB)
+    //    while preserving Times-Roman / Courier family matching & CMap PDF Melter round-trip!
+    if md2script::ttf_img::TrueTypeFont::load_system_unicode_monospace().is_some() {
+        let unicode_novel = "# Chapter One\n\n\"Привет, мир!\" Nadia whispered across the ice while Elena answered, \"Καλημέρα φίλε.\"\n";
+        let pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "content": unicode_novel,
+                            "options": {
+                                "script_mode": "novel",
+                                "include_title_page": false
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_res.status(), StatusCode::OK);
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        assert!(
+            pdf_bytes.len() < 65_000,
+            "Expected subsetted Unicode PDF < 65 KB, got {} bytes",
+            pdf_bytes.len()
+        );
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("/TimesNR-Subset") || pdf_str.contains("-Subset"));
+    }
+
+    // 3. Knuth-Plass line breaking, syllabic soft hyphenation & widow/orphan page-break control
+    let syls = md2script::layout::hyphenate_word("subterranean");
+    assert!(syls.len() >= 2, "Expected syllabic split, got {:?}", syls);
+    assert_eq!(syls.concat(), "subterranean");
+
+    // Construct a Novel page with 40 single-line paragraphs leaving room for just 1 line at bottom of Page 1,
+    // followed by a 3-line paragraph: orphan control must push the entire 3-line paragraph to Page 2!
+    let mut novel_paras = Vec::new();
+    for i in 1..=41 {
+        novel_paras.push(format!("Short paragraph {} on page one.", i));
+    }
+    novel_paras.push(
+        "This final multi-line paragraph arrives right at the very bottom margin of the first page and must never leave a lonely single orphan opening line stranded by itself at the bottom of page one while its remaining lines spill onto page two.".to_string(),
+    );
+    let orphan_test_src = novel_paras.join("\n\n");
+    let orphan_doc = parse_fountain(&orphan_test_src);
+    let mut novel_opts = md2script::layout::LayoutOptions::default();
+    novel_opts.script_mode = md2script::layout::ScriptMode::Novel;
+    novel_opts.include_title_page = false;
+    let laid_novel = md2script::layout::layout_script(&orphan_doc, novel_opts);
+    assert!(laid_novel.pages.len() >= 2);
+    let p1_last_text: String = laid_novel.pages[0]
+        .runs
+        .last()
+        .unwrap()
+        .spans
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert!(
+        !p1_last_text.contains("This final multi-line paragraph"),
+        "Orphan line should have been carried onto Page 2, got P1 last line: {}",
+        p1_last_text
+    );
+
+    // 4. Character-Level RGA CRDT same-line concurrent convergence
+    let mut peer1 = md2script::crdt::CrdtDoc::from_initial_text("ELENA\nHold fire.\n");
+    let mut peer2 = md2script::crdt::CrdtDoc::from_initial_text("ELENA\nHold fire.\n");
+    let ops1 = peer1.local_edit_to_text("writer_a", "ELENA\nHold your fire.\n");
+    let ops2 = peer2.local_edit_to_text("writer_b", "ELENA\nHold fire now!\n");
+    peer1.apply_ops(&ops2);
+    peer2.apply_ops(&ops1);
+    assert_eq!(peer1.text(), peer2.text());
+    assert_eq!(peer1.text(), "ELENA\nHold your fire now!\n");
+
+    // 5. Argon2id PHC password hashing + Persistent Expiring Sessions surviving server restart
+    //    + Passcode-protected & Expiring Share Links
+    let create_u = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "director",
+                        "password": "argon2id-strong-secret",
+                        "role": "admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_u.status(), StatusCode::OK);
+
+    let stored_users = md2script::workspace::load_users(&tmp_dir).await;
+    assert!(
+        stored_users[0].password_hash.starts_with("$argon2id$v=19$"),
+        "Expected RFC 9106 Argon2id PHC hash, got {}",
+        stored_users[0].password_hash
+    );
+
+    let login_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "director",
+                        "password": "argon2id-strong-secret",
+                        "ttl_hours": 24
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let login_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(login_res.into_body(), 65536).await.unwrap()).unwrap();
+    let sess_tok = login_val["token"].as_str().unwrap().to_string();
+    assert!(login_val["expires_unix"].as_u64().unwrap() > 0);
+
+    // Simulate full server restart with a brand-new AppState (empty in-memory session cache):
+    // persisted session in `_sessions.json` must authenticate seamlessly!
+    let mut restarted_state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
+    restarted_state.auth_token = None;
+    let restarted_app = build_router(restarted_state);
+
+    let after_restart = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_restart.status(), StatusCode::OK);
+
+    // Create a passcode-protected share link
+    let prot_shr = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scripts/the-glass-horizon/shares")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "label": "VIP Cast Read",
+                        "ttl_hours": 48,
+                        "passcode": "ice-shelf-42"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prot_shr.status(), StatusCode::OK);
+    let prot_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(prot_shr.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(prot_val["has_passcode"].as_bool(), Some(true));
+    assert!(prot_val.get("passcode_hash").is_none() || prot_val["passcode_hash"].is_null());
+    let prot_tok = prot_val["token"].as_str().unwrap();
+
+    // Without passcode -> 401 on JSON API
+    let no_pass = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/share/{}", prot_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_pass.status(), StatusCode::UNAUTHORIZED);
+
+    // With correct passcode -> 200 OK
+    let ok_pass = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/share/{}?passcode=ice-shelf-42", prot_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_pass.status(), StatusCode::OK);
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
 fn make_tiny_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;

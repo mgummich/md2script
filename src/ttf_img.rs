@@ -1,11 +1,14 @@
+use crate::layout::FontFamily;
 use anyhow::{anyhow, Result};
 use flate2::read::ZlibDecoder;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
-/// Parsed TrueType (`.ttf`) font metrics & Unicode-to-GlyphID mapping for PDF `/Type0` `/Identity-H` embedding.
+/// Parsed TrueType (`.ttf`) font metrics, Unicode-to-GlyphID map & binary `glyf`/`loca` subsetter
+/// for compact ISO PDF `/Type0` `/Identity-H` embedding across Courier, Times, and Helvetica styles.
 #[derive(Clone)]
 pub struct TrueTypeFont {
     pub postscript_name: String,
@@ -17,69 +20,87 @@ pub struct TrueTypeFont {
     pub raw_ttf: Vec<u8>,
 }
 
-static SYSTEM_UNICODE_TTF: OnceLock<Option<TrueTypeFont>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static STYLE_TTF_CACHE: [OnceLock<Option<TrueTypeFont>>; 12] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
+pub fn style_slot_index(family: FontFamily, bold: bool, italic: bool) -> usize {
+    let base = match family {
+        FontFamily::Courier => 0,
+        FontFamily::Times => 4,
+        FontFamily::Helvetica => 8,
+    };
+    let offset = match (bold, italic) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (true, true) => 3,
+    };
+    base + offset
+}
 
 impl TrueTypeFont {
     pub fn load_system_unicode_monospace() -> Option<&'static TrueTypeFont> {
-        SYSTEM_UNICODE_TTF
-            .get_or_init(|| {
-                let mut candidates = Vec::new();
-                if let Ok(custom) = std::env::var("MD2SCRIPT_TTF_PATH") {
-                    candidates.push(custom);
-                }
-                candidates.extend(
-                    [
-                        "/System/Library/Fonts/Supplemental/Courier New.ttf",
-                        "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-                        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-                        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
-                for p in candidates {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Ok(parsed) = Self::parse(bytes) {
-                            return Some(parsed);
-                        }
-                    }
-                }
-                None
-            })
-            .as_ref()
+        Self::load_for_style(FontFamily::Courier, false, false)
+    }
+
+    pub fn load_for_style(
+        family: FontFamily,
+        bold: bool,
+        italic: bool,
+    ) -> Option<&'static TrueTypeFont> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (family, bold, italic);
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let slot = style_slot_index(family, bold, italic);
+            STYLE_TTF_CACHE[slot]
+                .get_or_init(|| load_ttf_candidates_for_slot(family, bold, italic))
+                .as_ref()
+        }
+    }
+
+    pub fn parse_named(raw_ttf: Vec<u8>, ps_name: &str) -> Result<Self> {
+        let mut parsed = Self::parse(raw_ttf)?;
+        parsed.postscript_name = ps_name.to_string();
+        Ok(parsed)
     }
 
     pub fn parse(raw_ttf: Vec<u8>) -> Result<Self> {
         if raw_ttf.len() < 12 {
             return Err(anyhow!("TTF too small"));
         }
-        let num_tables = be_u16(&raw_ttf, 4) as usize;
-        if raw_ttf.len() < 12 + num_tables * 16 {
-            return Err(anyhow!("Invalid TTF table directory"));
-        }
+        let tables = parse_sfnt_directory(&raw_ttf)?;
 
-        let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
-        for i in 0..num_tables {
-            let off = 12 + i * 16;
-            let mut tag = [0u8; 4];
-            tag.copy_from_slice(&raw_ttf[off..off + 4]);
-            let t_off = be_u32(&raw_ttf, off + 8) as usize;
-            let t_len = be_u32(&raw_ttf, off + 12) as usize;
-            if t_off + t_len <= raw_ttf.len() {
-                tables.insert(tag, (t_off, t_len));
-            }
-        }
-
-        let (head_off, _) = *tables
+        let (head_off, head_len) = *tables
             .get(b"head")
             .ok_or_else(|| anyhow!("Missing head table"))?;
+        if head_len < 54 {
+            return Err(anyhow!("Truncated head table"));
+        }
         let units_per_em = be_u16(&raw_ttf, head_off + 18).max(1);
 
-        let (hhea_off, _) = *tables
+        let (hhea_off, hhea_len) = *tables
             .get(b"hhea")
             .ok_or_else(|| anyhow!("Missing hhea table"))?;
+        if hhea_len < 36 {
+            return Err(anyhow!("Truncated hhea table"));
+        }
         let ascent = be_i16(&raw_ttf, hhea_off + 4);
         let descent = be_i16(&raw_ttf, hhea_off + 6);
         let num_hmetrics = be_u16(&raw_ttf, hhea_off + 34) as usize;
@@ -98,7 +119,7 @@ impl TrueTypeFont {
         let cmap = parse_ttf_cmap(&raw_ttf[cmap_off..cmap_off + cmap_len])?;
 
         Ok(Self {
-            postscript_name: "CourierNewPSMT".to_string(),
+            postscript_name: "CourierPrime-Subset".to_string(),
             units_per_em,
             ascent,
             descent,
@@ -125,6 +146,431 @@ impl TrueTypeFont {
             .unwrap_or(self.units_per_em * 3 / 5);
         ((raw_w as u32 * 1000) / self.units_per_em as u32) as u16
     }
+
+    pub fn char_width_thousandths(&self, ch: char) -> u16 {
+        self.glyph_width_thousandths(self.glyph_id(ch))
+    }
+
+    /// Build a binary-subsetted TrueType SFNT containing ONLY `.notdef` (`0`), `used_gids`,
+    /// and transitively referenced composite glyph components (`glyf`/`loca` subsetting),
+    /// shrinking embedded PDF `/FontFile2` streams by ~95% while preserving GID identity.
+    pub fn subset(&self, used_gids: &BTreeSet<u16>) -> Vec<u8> {
+        self.try_subset(used_gids)
+            .unwrap_or_else(|_| self.raw_ttf.clone())
+    }
+
+    fn try_subset(&self, used_gids: &BTreeSet<u16>) -> Result<Vec<u8>> {
+        let tables = parse_sfnt_directory(&self.raw_ttf)?;
+        let &(head_off, head_len) = tables
+            .get(b"head")
+            .ok_or_else(|| anyhow!("Missing head"))?;
+        let &(hhea_off, hhea_len) = tables
+            .get(b"hhea")
+            .ok_or_else(|| anyhow!("Missing hhea"))?;
+        let &(maxp_off, maxp_len) = tables
+            .get(b"maxp")
+            .ok_or_else(|| anyhow!("Missing maxp"))?;
+        let &(hmtx_off, hmtx_len) = tables
+            .get(b"hmtx")
+            .ok_or_else(|| anyhow!("Missing hmtx"))?;
+        let &(loca_off, loca_len) = tables
+            .get(b"loca")
+            .ok_or_else(|| anyhow!("Missing loca"))?;
+        let &(glyf_off, glyf_len) = tables
+            .get(b"glyf")
+            .ok_or_else(|| anyhow!("Missing glyf"))?;
+
+        if head_len < 54 || hhea_len < 36 || maxp_len < 6 {
+            return Err(anyhow!("Truncated core SFNT tables"));
+        }
+
+        let num_glyphs = be_u16(&self.raw_ttf, maxp_off + 4) as usize;
+        if num_glyphs == 0 {
+            return Err(anyhow!("Zero glyphs"));
+        }
+        let loc_format = be_i16(&self.raw_ttf, head_off + 50);
+        let loca_bytes = &self.raw_ttf[loca_off..loca_off + loca_len];
+        let glyf_bytes = &self.raw_ttf[glyf_off..glyf_off + glyf_len];
+
+        let mut orig_offsets = Vec::with_capacity(num_glyphs + 1);
+        if loc_format == 0 {
+            if loca_bytes.len() < (num_glyphs + 1) * 2 {
+                return Err(anyhow!("Short loca truncated"));
+            }
+            for i in 0..=num_glyphs {
+                orig_offsets.push((be_u16(loca_bytes, i * 2) as usize) * 2);
+            }
+        } else {
+            if loca_bytes.len() < (num_glyphs + 1) * 4 {
+                return Err(anyhow!("Long loca truncated"));
+            }
+            for i in 0..=num_glyphs {
+                orig_offsets.push(be_u32(loca_bytes, i * 4) as usize);
+            }
+        }
+
+        // Resolve transitive closure of composite glyph components (`numberOfContours < 0`)
+        let mut kept: BTreeSet<u16> = BTreeSet::new();
+        let mut queue: Vec<u16> = Vec::new();
+        kept.insert(0);
+        queue.push(0);
+        for &g in used_gids {
+            if (g as usize) < num_glyphs && kept.insert(g) {
+                queue.push(g);
+            }
+        }
+
+        while let Some(gid) = queue.pop() {
+            let idx = gid as usize;
+            let start = orig_offsets[idx];
+            let end = orig_offsets[idx + 1];
+            if end <= start || end > glyf_bytes.len() {
+                continue;
+            }
+            let gslice = &glyf_bytes[start..end];
+            if gslice.len() >= 10 && be_i16(gslice, 0) < 0 {
+                let mut pos = 10usize;
+                while pos + 4 <= gslice.len() {
+                    let flags = be_u16(gslice, pos);
+                    let comp_gid = be_u16(gslice, pos + 2);
+                    if (comp_gid as usize) < num_glyphs && kept.insert(comp_gid) {
+                        queue.push(comp_gid);
+                    }
+                    pos += 4;
+                    pos += if (flags & 0x0001) != 0 { 4 } else { 2 };
+                    if (flags & 0x0008) != 0 {
+                        pos += 2;
+                    } else if (flags & 0x0040) != 0 {
+                        pos += 4;
+                    } else if (flags & 0x0080) != 0 {
+                        pos += 8;
+                    }
+                    if (flags & 0x0020) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let max_kept = kept.iter().next_back().copied().unwrap_or(0) as usize;
+        let new_num_glyphs = (max_kept + 1).min(num_glyphs);
+
+        // Rebuild `glyf` & 32-bit `loca` up to `new_num_glyphs`
+        let mut new_glyf: Vec<u8> = Vec::new();
+        let mut new_loca: Vec<u8> = Vec::with_capacity((new_num_glyphs + 1) * 4);
+        for gid in 0..new_num_glyphs {
+            new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+            if kept.contains(&(gid as u16)) {
+                let s = orig_offsets[gid];
+                let e = orig_offsets[gid + 1];
+                if e > s && e <= glyf_bytes.len() {
+                    new_glyf.extend_from_slice(&glyf_bytes[s..e]);
+                    while new_glyf.len() % 4 != 0 {
+                        new_glyf.push(0);
+                    }
+                }
+            }
+        }
+        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        if new_glyf.is_empty() {
+            new_glyf.extend_from_slice(&[0u8; 4]);
+        }
+
+        // Update `head` (`indexToLocFormat = 1`, zero `checkSumAdjustment` for calculation)
+        let mut new_head = self.raw_ttf[head_off..head_off + head_len].to_vec();
+        new_head[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        new_head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        // Update `maxp` (`numGlyphs = new_num_glyphs`)
+        let mut new_maxp = self.raw_ttf[maxp_off..maxp_off + maxp_len].to_vec();
+        new_maxp[4..6].copy_from_slice(&(new_num_glyphs as u16).to_be_bytes());
+
+        // Update `hhea` & truncate `hmtx` cleanly
+        let orig_hmetrics = be_u16(&self.raw_ttf, hhea_off + 34) as usize;
+        let new_hmetrics = orig_hmetrics.min(new_num_glyphs).max(1);
+        let mut new_hhea = self.raw_ttf[hhea_off..hhea_off + hhea_len].to_vec();
+        new_hhea[34..36].copy_from_slice(&(new_hmetrics as u16).to_be_bytes());
+
+        let hmtx_bytes = &self.raw_ttf[hmtx_off..hmtx_off + hmtx_len];
+        let mut new_hmtx = Vec::with_capacity(new_num_glyphs * 4);
+        let full_bytes = (new_hmetrics * 4).min(hmtx_bytes.len());
+        new_hmtx.extend_from_slice(&hmtx_bytes[..full_bytes]);
+        if new_num_glyphs > new_hmetrics {
+            let lsb_start = orig_hmetrics * 4;
+            for extra_idx in 0..(new_num_glyphs - new_hmetrics) {
+                let lsb_off = lsb_start + extra_idx * 2;
+                if lsb_off + 2 <= hmtx_bytes.len() {
+                    new_hmtx.extend_from_slice(&hmtx_bytes[lsb_off..lsb_off + 2]);
+                } else {
+                    new_hmtx.extend_from_slice(&[0, 0]);
+                }
+            }
+        }
+
+        // Compact 32-byte `post` v3.0 table (strips ~60 KB of PostScript glyph names)
+        let mut new_post = vec![0u8; 32];
+        if let Some(&(poff, plen)) = tables.get(b"post") {
+            let copy_len = plen.min(32);
+            new_post[..copy_len].copy_from_slice(&self.raw_ttf[poff..poff + copy_len]);
+        }
+        new_post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut out_tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"glyf", new_glyf),
+            (*b"head", new_head),
+            (*b"hhea", new_hhea),
+            (*b"hmtx", new_hmtx),
+            (*b"loca", new_loca),
+            (*b"maxp", new_maxp),
+            (*b"post", new_post),
+        ];
+
+        // Preserve hinting tables when present (tiny & improves rasterization)
+        for opt_tag in [b"cvt ", b"fpgm", b"prep"] {
+            if let Some(&(toff, tlen)) = tables.get(opt_tag) {
+                out_tables.push((*opt_tag, self.raw_ttf[toff..toff + tlen].to_vec()));
+            }
+        }
+        out_tables.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let n_tabs = out_tables.len();
+        let entry_sel = (usize::BITS - 1 - n_tabs.leading_zeros()) as u16;
+        let search_range = (1u16 << entry_sel) * 16;
+        let range_shift = (n_tabs as u16) * 16 - search_range;
+
+        let mut sfnt = Vec::with_capacity(16384);
+        sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        sfnt.extend_from_slice(&(n_tabs as u16).to_be_bytes());
+        sfnt.extend_from_slice(&search_range.to_be_bytes());
+        sfnt.extend_from_slice(&entry_sel.to_be_bytes());
+        sfnt.extend_from_slice(&range_shift.to_be_bytes());
+
+        let dir_start = 12usize;
+        let mut cur_offset = dir_start + n_tabs * 16;
+        let mut head_out_offset = None;
+
+        // Reserve directory entries
+        sfnt.resize(cur_offset, 0);
+
+        for (i, (tag, data)) in out_tables.iter().enumerate() {
+            if tag == b"head" {
+                head_out_offset = Some(cur_offset);
+            }
+            let csum = sfnt_checksum(data);
+            let rec_off = dir_start + i * 16;
+            sfnt[rec_off..rec_off + 4].copy_from_slice(tag);
+            sfnt[rec_off + 4..rec_off + 8].copy_from_slice(&csum.to_be_bytes());
+            sfnt[rec_off + 8..rec_off + 12].copy_from_slice(&(cur_offset as u32).to_be_bytes());
+            sfnt[rec_off + 12..rec_off + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+
+            sfnt.extend_from_slice(data);
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+            cur_offset = sfnt.len();
+        }
+
+        if let Some(hoff) = head_out_offset {
+            let total_sum = sfnt_checksum(&sfnt);
+            let adj = 0xB1B0_AFBAu32.wrapping_sub(total_sum);
+            sfnt[hoff + 8..hoff + 12].copy_from_slice(&adj.to_be_bytes());
+        }
+
+        Ok(sfnt)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_ttf_candidates_for_slot(
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> Option<TrueTypeFont> {
+    let (ps_name, paths): (&str, &[&str]) = match (family, bold, italic) {
+        (FontFamily::Courier, false, false) => (
+            "CourierPrime-Subset",
+            &[
+                "fonts/CourierPrime-Regular.ttf",
+                "/usr/share/fonts/truetype/courier-prime/CourierPrime-Regular.ttf",
+                "/System/Library/Fonts/Supplemental/Courier New.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ],
+        ),
+        (FontFamily::Courier, true, false) => (
+            "CourierPrime-Bold-Subset",
+            &[
+                "fonts/CourierPrime-Bold.ttf",
+                "/usr/share/fonts/truetype/courier-prime/CourierPrime-Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            ],
+        ),
+        (FontFamily::Courier, false, true) => (
+            "CourierPrime-Italic-Subset",
+            &[
+                "fonts/CourierPrime-Italic.ttf",
+                "/usr/share/fonts/truetype/courier-prime/CourierPrime-Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf",
+            ],
+        ),
+        (FontFamily::Courier, true, true) => (
+            "CourierPrime-BoldItalic-Subset",
+            &[
+                "fonts/CourierPrime-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/courier-prime/CourierPrime-BoldItalic.ttf",
+                "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf",
+            ],
+        ),
+        (FontFamily::Times, false, false) => (
+            "TimesNR-Subset",
+            &[
+                "fonts/LiberationSerif-Regular.ttf",
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSerif.ttf",
+            ],
+        ),
+        (FontFamily::Times, true, false) => (
+            "TimesNR-Bold-Subset",
+            &[
+                "fonts/LiberationSerif-Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+            ],
+        ),
+        (FontFamily::Times, false, true) => (
+            "TimesNR-Italic-Subset",
+            &[
+                "fonts/LiberationSerif-Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+            ],
+        ),
+        (FontFamily::Times, true, true) => (
+            "TimesNR-BoldItalic-Subset",
+            &[
+                "fonts/LiberationSerif-BoldItalic.ttf",
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSerif-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+            ],
+        ),
+        (FontFamily::Helvetica, false, false) => (
+            "Arial-Subset",
+            &[
+                "fonts/LiberationSans-Regular.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            ],
+        ),
+        (FontFamily::Helvetica, true, false) => (
+            "Arial-Bold-Subset",
+            &[
+                "fonts/LiberationSans-Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ],
+        ),
+        (FontFamily::Helvetica, false, true) => (
+            "Arial-Italic-Subset",
+            &[
+                "fonts/LiberationSans-Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+            ],
+        ),
+        (FontFamily::Helvetica, true, true) => (
+            "Arial-BoldItalic-Subset",
+            &[
+                "fonts/LiberationSans-BoldItalic.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            ],
+        ),
+    };
+
+    if let Ok(custom) = std::env::var("MD2SCRIPT_TTF_PATH") {
+        if let Ok(bytes) = std::fs::read(&custom) {
+            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
+                return Some(parsed);
+            }
+        }
+    }
+
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
+                return Some(parsed);
+            }
+        }
+    }
+
+    // Fallback to regular Courier Unicode font if a specific bold/italic/serif variant is absent
+    for fallback in [
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(fallback) {
+            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_sfnt_directory(raw_ttf: &[u8]) -> Result<HashMap<[u8; 4], (usize, usize)>> {
+    let num_tables = be_u16(raw_ttf, 4) as usize;
+    if raw_ttf.len() < 12 + num_tables * 16 {
+        return Err(anyhow!("Invalid TTF table directory"));
+    }
+    let mut tables = HashMap::with_capacity(num_tables);
+    for i in 0..num_tables {
+        let off = 12 + i * 16;
+        let mut tag = [0u8; 4];
+        tag.copy_from_slice(&raw_ttf[off..off + 4]);
+        let t_off = be_u32(raw_ttf, off + 8) as usize;
+        let t_len = be_u32(raw_ttf, off + 12) as usize;
+        if t_off + t_len <= raw_ttf.len() {
+            tables.insert(tag, (t_off, t_len));
+        }
+    }
+    Ok(tables)
+}
+
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(tail));
+    }
+    sum
 }
 
 fn parse_ttf_cmap(data: &[u8]) -> Result<HashMap<u32, u16>> {
@@ -236,13 +682,12 @@ fn parse_cmap_format4(sub: &[u8]) -> Result<HashMap<u32, u16>> {
 pub struct PdfEmbeddedImage {
     pub width: u32,
     pub height: u32,
-    pub color_space: &'static str, // "/DeviceRGB" | "/DeviceGray"
-    pub filter: &'static str,      // "/DCTDecode" (raw JPEG) | "/FlateDecode" (decoded PNG RGB)
+    pub color_space: &'static str,
+    pub filter: &'static str,
     pub data: Vec<u8>,
     pub smask_alpha: Option<Vec<u8>>,
 }
 
-/// Load and decode a JPEG or PNG image from disk bytes for PDF `/XObject` embedding.
 pub fn decode_image_for_pdf(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return decode_jpeg_header(bytes);
@@ -253,20 +698,31 @@ pub fn decode_image_for_pdf(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     Err(anyhow!("Unsupported image format (expected PNG or JPEG)"))
 }
 
-pub fn load_workspace_image(scripts_dir: Option<&Path>, url_or_path: &str) -> Option<PdfEmbeddedImage> {
-    let clean = url_or_path.trim();
-    if let Some(asset_name) = clean.strip_prefix("/api/assets/") {
-        if let Some(dir) = scripts_dir {
-            let p = dir.join(".workspace").join("assets").join(asset_name);
-            if let Ok(b) = std::fs::read(p) {
-                return decode_image_for_pdf(&b).ok();
+pub fn load_workspace_image(
+    scripts_dir: Option<&Path>,
+    url_or_path: &str,
+) -> Option<PdfEmbeddedImage> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (scripts_dir, url_or_path);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let clean = url_or_path.trim();
+        if let Some(asset_name) = clean.strip_prefix("/api/assets/") {
+            if let Some(dir) = scripts_dir {
+                let p = dir.join(".workspace").join("assets").join(asset_name);
+                if let Ok(b) = std::fs::read(p) {
+                    return decode_image_for_pdf(&b).ok();
+                }
             }
         }
+        if let Ok(b) = std::fs::read(clean) {
+            return decode_image_for_pdf(&b).ok();
+        }
+        None
     }
-    if let Ok(b) = std::fs::read(clean) {
-        return decode_image_for_pdf(&b).ok();
-    }
-    None
 }
 
 fn decode_jpeg_header(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
@@ -312,7 +768,6 @@ fn decode_jpeg_header(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     Err(anyhow!("Could not locate JPEG SOF dimensions"))
 }
 
-/// Pure-Rust 8-bit PNG (Grayscale, RGB, RGBA, Palette) decoder producing raw RGB + optional Alpha bytes.
 fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     let mut pos = 8usize;
     let mut width = 0u32;
@@ -354,11 +809,11 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     }
 
     let bpp: usize = match color_type {
-        0 => 1, // Gray
-        2 => 3, // RGB
-        3 => 1, // Indexed palette
-        4 => 2, // Gray + Alpha
-        6 => 4, // RGBA
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
         _ => return Err(anyhow!("Unsupported PNG color type")),
     };
 

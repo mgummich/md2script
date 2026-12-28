@@ -1,5 +1,7 @@
 use crate::layout::CustomPdfPage;
 use anyhow::{anyhow, Result};
+use argon2::password_hash::SaltString;
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -158,10 +160,68 @@ pub struct ShareLink {
     pub label: String,
     pub created_by: String,
     pub created_at: String,
+    #[serde(default)]
+    pub expires_unix: Option<u64>,
+    #[serde(default)]
+    pub has_passcode: bool,
+    #[serde(default)]
+    pub passcode_hash: Option<String>,
+}
+
+impl ShareLink {
+    pub fn redacted(mut self) -> Self {
+        self.has_passcode = self.passcode_hash.is_some() || self.has_passcode;
+        self.passcode_hash = None;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ShareAccessResult {
+    NotFound,
+    Expired,
+    PasscodeRequired,
+    Granted(ShareLink),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedSession {
+    pub token: String,
+    pub username: String,
+    pub role: UserRole,
+    pub created_unix: u64,
+    pub expires_unix: u64,
 }
 
 fn meta_dir(scripts_dir: &Path) -> PathBuf {
     scripts_dir.join(".workspace")
+}
+
+/// Hash a password or share-link passcode using RFC 9106 Argon2id (19 MiB, t=2, p=1).
+pub fn hash_secret_argon2id(secret: &str) -> Result<String> {
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+        .map_err(|e| anyhow!("Salt encode error: {}", e))?;
+    let params = Params::new(19_456, 2, 1, None)
+        .map_err(|e| anyhow!("Argon2id params error: {}", e))?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let phc = argon
+        .hash_password(secret.as_bytes(), &salt)
+        .map_err(|e| anyhow!("Argon2id hash error: {}", e))?
+        .to_string();
+    Ok(phc)
+}
+
+pub fn verify_secret_argon2id_or_legacy(secret: &str, stored_hash: &str, legacy_salt: &str) -> bool {
+    if stored_hash.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(stored_hash) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(secret.as_bytes(), &parsed)
+            .is_ok()
+    } else {
+        hash_password_sha256(secret, legacy_salt) == stored_hash
+    }
 }
 
 pub fn hash_password_sha256(password: &str, salt: &str) -> String {
@@ -227,15 +287,14 @@ pub async fn create_or_update_user(
     }
 
     let mut users = load_users(scripts_dir).await;
-    let salt = Uuid::new_v4().to_string();
-    let password_hash = hash_password_sha256(password, &salt);
+    let password_hash = hash_secret_argon2id(password)?;
     let now = Utc::now().to_rfc3339();
 
     if let Some(existing) = users
         .iter_mut()
         .find(|u| u.username.eq_ignore_ascii_case(&clean))
     {
-        existing.salt = salt;
+        existing.salt = String::new();
         existing.password_hash = password_hash;
         existing.role = role;
         let summary = UserSummary {
@@ -249,7 +308,7 @@ pub async fn create_or_update_user(
 
     let acc = UserAccount {
         username: clean.clone(),
-        salt,
+        salt: String::new(),
         password_hash,
         role,
         created_at: now.clone(),
@@ -284,8 +343,7 @@ pub async fn verify_user_credentials(
     let found = users
         .into_iter()
         .find(|u| u.username.eq_ignore_ascii_case(username.trim()))?;
-    let candidate = hash_password_sha256(password, &found.salt);
-    if candidate == found.password_hash {
+    if verify_secret_argon2id_or_legacy(password, &found.password_hash, &found.salt) {
         Some(UserSummary {
             username: found.username,
             role: found.role,
@@ -293,6 +351,66 @@ pub async fn verify_user_credentials(
         })
     } else {
         None
+    }
+}
+
+pub async fn load_persisted_sessions(scripts_dir: &Path) -> Vec<PersistedSession> {
+    let path = meta_dir(scripts_dir).join("_sessions.json");
+    if let Ok(bytes) = tokio::fs::read(path).await {
+        if let Ok(list) = serde_json::from_slice::<Vec<PersistedSession>>(&bytes) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+async fn save_persisted_sessions(scripts_dir: &Path, sessions: &[PersistedSession]) -> Result<()> {
+    let dir = meta_dir(scripts_dir);
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join("_sessions.json");
+    tokio::fs::write(path, serde_json::to_vec_pretty(sessions)?).await?;
+    Ok(())
+}
+
+pub async fn create_persisted_session(
+    scripts_dir: &Path,
+    username: &str,
+    role: UserRole,
+    ttl_secs: u64,
+) -> Result<PersistedSession> {
+    let now = Utc::now().timestamp().max(0) as u64;
+    let mut sessions = load_persisted_sessions(scripts_dir).await;
+    sessions.retain(|s| s.expires_unix > now);
+    let sess = PersistedSession {
+        token: format!("sess_{}", Uuid::new_v4().simple()),
+        username: username.to_string(),
+        role,
+        created_unix: now,
+        expires_unix: now.saturating_add(ttl_secs.max(60)),
+    };
+    sessions.push(sess.clone());
+    save_persisted_sessions(scripts_dir, &sessions).await?;
+    Ok(sess)
+}
+
+pub async fn resolve_persisted_session(scripts_dir: &Path, token: &str) -> Option<PersistedSession> {
+    let now = Utc::now().timestamp().max(0) as u64;
+    let sessions = load_persisted_sessions(scripts_dir).await;
+    sessions
+        .into_iter()
+        .find(|s| s.token == token.trim() && s.expires_unix > now)
+}
+
+pub async fn revoke_persisted_session(scripts_dir: &Path, token: &str) -> Result<bool> {
+    let now = Utc::now().timestamp().max(0) as u64;
+    let mut sessions = load_persisted_sessions(scripts_dir).await;
+    let before = sessions.len();
+    sessions.retain(|s| s.token != token.trim() && s.expires_unix > now);
+    if sessions.len() != before {
+        save_persisted_sessions(scripts_dir, &sessions).await?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -319,14 +437,17 @@ pub async fn list_share_links_for_script(scripts_dir: &Path, script_id: &str) ->
         .await
         .into_iter()
         .filter(|s| s.script_id == script_id)
+        .map(|s| s.redacted())
         .collect()
 }
 
-pub async fn create_share_link(
+pub async fn create_share_link_with_options(
     scripts_dir: &Path,
     script_id: &str,
     label: &str,
     created_by: &str,
+    ttl_hours: Option<u64>,
+    passcode: Option<&str>,
 ) -> Result<ShareLink> {
     let mut links = load_share_links(scripts_dir).await;
     let token = format!(
@@ -334,6 +455,17 @@ pub async fn create_share_link(
         Uuid::new_v4().simple(),
         &Uuid::new_v4().simple().to_string()[..8]
     );
+    let now_unix = Utc::now().timestamp().max(0) as u64;
+    let expires_unix = ttl_hours
+        .filter(|&h| h > 0)
+        .map(|h| now_unix.saturating_add(h.saturating_mul(3600)));
+
+    let clean_pass = passcode.map(|p| p.trim()).filter(|p| !p.is_empty());
+    let passcode_hash = match clean_pass {
+        Some(pw) => Some(hash_secret_argon2id(pw)?),
+        None => None,
+    };
+
     let link = ShareLink {
         token,
         script_id: script_id.to_string(),
@@ -344,10 +476,22 @@ pub async fn create_share_link(
         },
         created_by: created_by.to_string(),
         created_at: Utc::now().to_rfc3339(),
+        expires_unix,
+        has_passcode: passcode_hash.is_some(),
+        passcode_hash,
     };
     links.push(link.clone());
     save_share_links(scripts_dir, &links).await?;
-    Ok(link)
+    Ok(link.redacted())
+}
+
+pub async fn create_share_link(
+    scripts_dir: &Path,
+    script_id: &str,
+    label: &str,
+    created_by: &str,
+) -> Result<ShareLink> {
+    create_share_link_with_options(scripts_dir, script_id, label, created_by, None, None).await
 }
 
 pub async fn resolve_share_link(scripts_dir: &Path, token: &str) -> Option<ShareLink> {
@@ -355,6 +499,31 @@ pub async fn resolve_share_link(scripts_dir: &Path, token: &str) -> Option<Share
         .await
         .into_iter()
         .find(|s| s.token == token.trim())
+}
+
+pub async fn verify_share_link_access(
+    scripts_dir: &Path,
+    token: &str,
+    provided_passcode: Option<&str>,
+) -> ShareAccessResult {
+    let Some(link) = resolve_share_link(scripts_dir, token).await else {
+        return ShareAccessResult::NotFound;
+    };
+    let now_unix = Utc::now().timestamp().max(0) as u64;
+    if let Some(exp) = link.expires_unix {
+        if now_unix >= exp {
+            return ShareAccessResult::Expired;
+        }
+    }
+    if let Some(ref phash) = link.passcode_hash {
+        let Some(pw) = provided_passcode.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            return ShareAccessResult::PasscodeRequired;
+        };
+        if !verify_secret_argon2id_or_legacy(pw, phash, "") {
+            return ShareAccessResult::PasscodeRequired;
+        }
+    }
+    ShareAccessResult::Granted(link.redacted())
 }
 
 pub async fn delete_share_link(scripts_dir: &Path, token: &str) -> Result<bool> {

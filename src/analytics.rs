@@ -527,7 +527,7 @@ pub fn generate_breakdown_report(
                 .collect::<String>()
         })
         .unwrap_or_else(|| "Screenplay".to_string());
-    let slug = crate::server::sanitize_slug(&title);
+    let slug = crate::fountain::sanitize_slug(&title);
 
     let mut flat_scenes: Vec<&OutlineNode> = Vec::new();
     collect_scenes(&laid.outline, &mut flat_scenes);
