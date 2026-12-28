@@ -1,0 +1,1745 @@
+use crate::analytics::{analyze_script, generate_breakdown_report, ReportKind, ScreenplayAnalytics};
+use crate::fountain::{parse_fountain, rename_character};
+use crate::interop::{
+    export_docx, export_epub, export_fdx, export_formatted_txt, export_html, export_rtf,
+    export_textbundle, import_any_to_fountain, import_textbundle,
+};
+use crate::layout::{
+    compute_changed_lines, compute_locked_page_anchors, layout_script_full,
+    layout_script_with_changed_set, LaidOutScript, LayoutOptions,
+};
+use crate::lookup::{analyze_grammar, lookup_word, GrammarReport, LookupResponse};
+use crate::names::{search_character_names, NameSearchResponse};
+use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
+use crate::templates::{builtin_templates, ScriptTemplate, FEATURE_FILM_TEMPLATE};
+use crate::workspace::{
+    create_or_update_user, create_share_link, create_snapshot, delete_share_link, delete_user,
+    ensure_plugins_dir, get_snapshot, list_plugins, list_share_links_for_script, list_snapshots,
+    list_users, load_script_meta, load_sprints, load_users, resolve_share_link, save_script_meta,
+    save_sprints, spawn_file_watcher, three_way_merge_lines, verify_user_credentials,
+    PluginDescriptor, ScriptWorkspaceMeta, ShareLink, SnapshotRecord, SnapshotSummary,
+    SprintEntry, SprintTracker, UserRole, UserSummary,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
+
+const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
+const EMBEDDED_STYLES_CSS: &str = include_str!("../web/styles.css");
+const EMBEDDED_APP_JS: &str = include_str!("../web/app.js");
+const EMBEDDED_CORKBOARD_JS: &str = include_str!("../web/corkboard.js");
+const EMBEDDED_TIMELINE_JS: &str = include_str!("../web/timeline.js");
+const EMBEDDED_ANALYTICS_JS: &str = include_str!("../web/analytics.js");
+const EMBEDDED_OVERVIEW_JS: &str = include_str!("../web/overview.js");
+const EMBEDDED_MODALS_JS: &str = include_str!("../web/modals.js");
+const EMBEDDED_MANIFEST_JSON: &str = include_str!("../web/manifest.json");
+const EMBEDDED_SW_JS: &str = include_str!("../web/sw.js");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerCursor {
+    pub client_id: String,
+    pub username: String,
+    pub color: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+pub struct RoomState {
+    pub tx: broadcast::Sender<String>,
+    pub revision: u64,
+    pub content: String,
+    pub history: Vec<(u64, String)>,
+    pub cursors: HashMap<String, PeerCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub username: String,
+    pub role: UserRole,
+    pub created_unix: u64,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub scripts_dir: PathBuf,
+    pub web_dir: PathBuf,
+    pub plugins_dir: PathBuf,
+    pub auth_token: Option<String>,
+    pub fs_events_tx: broadcast::Sender<String>,
+    pub rooms: Arc<RwLock<HashMap<String, RoomState>>>,
+    pub sessions: Arc<RwLock<HashMap<String, AuthSession>>>,
+}
+
+impl AppState {
+    pub fn new(scripts_dir: PathBuf, web_dir: PathBuf) -> Self {
+        let (fs_events_tx, _) = broadcast::channel(64);
+        Self {
+            scripts_dir,
+            web_dir,
+            plugins_dir: PathBuf::from("plugins"),
+            auth_token: std::env::var("MD2SCRIPT_AUTH_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            fs_events_tx,
+            rooms: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_watcher(self) -> Self {
+        spawn_file_watcher(self.scripts_dir.clone(), self.fs_events_tx.clone());
+        self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ParseRequest {
+    pub content: String,
+    #[serde(default)]
+    pub options: LayoutOptions,
+    pub script_id: Option<String>,
+    pub compare_against: Option<String>,
+    pub compare_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub character_groups: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ParseResponse {
+    #[serde(flatten)]
+    pub laid_out: LaidOutScript,
+    pub analytics: ScreenplayAnalytics,
+    pub grammar: Option<GrammarReport>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportRequest {
+    pub content: String,
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub options: LayoutOptions,
+    pub script_id: Option<String>,
+    pub compare_against: Option<String>,
+    pub compare_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    pub shelf_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ExportQuery {
+    pub disposition: Option<String>,
+    pub format: Option<String>,
+    pub character: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportRequest {
+    pub filename: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportResponse {
+    pub fountain: String,
+    pub shelf_json: Option<String>,
+    pub detected_format: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameCharacterRequest {
+    pub content: String,
+    pub old_name: String,
+    pub new_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RenameCharacterResponse {
+    pub content: String,
+    pub replacements: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LookupQuery {
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct NameQuery {
+    pub q: Option<String>,
+    pub origin: Option<String>,
+    pub gender: Option<String>,
+    pub limit: Option<usize>,
+    pub seed: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SavedScriptSummary {
+    pub id: String,
+    pub filename: String,
+    pub title: String,
+    pub project: String,
+    pub episode_code: Option<String>,
+    pub updated_unix: u64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SavedScriptDetail {
+    pub id: String,
+    pub filename: String,
+    pub title: String,
+    pub content: String,
+    pub meta: ScriptWorkspaceMeta,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveScriptRequest {
+    pub id: Option<String>,
+    pub content: String,
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSnapshotRequest {
+    pub label: String,
+    pub revision_color: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LogSprintRequest {
+    pub script_id: String,
+    pub duration_minutes: usize,
+    pub words_delta: i64,
+    pub total_words: usize,
+    pub daily_word_goal: Option<usize>,
+    pub daily_page_goal: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetUploadRequest {
+    pub filename: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LoginRequest {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertUserRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub role: UserRole,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CreateShareRequest {
+    pub label: Option<String>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let shared = Arc::new(state);
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/styles.css", get(serve_styles))
+        .route("/app.js", get(serve_app_js))
+        .route("/corkboard.js", get(serve_corkboard_js))
+        .route("/timeline.js", get(serve_timeline_js))
+        .route("/analytics.js", get(serve_analytics_js))
+        .route("/overview.js", get(serve_overview_js))
+        .route("/modals.js", get(serve_modals_js))
+        .route("/manifest.json", get(serve_manifest))
+        .route("/sw.js", get(serve_sw))
+        .route("/plugins/{filename}", get(serve_plugin_file))
+        .route("/share/{token}", get(serve_public_share_page))
+        .route("/api/health", get(api_health))
+        .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/users", get(api_list_users).post(api_upsert_user))
+        .route("/api/auth/users/{username}", delete(api_delete_user))
+        .route("/api/share/{token}", get(api_public_share_json))
+        .route("/api/share/{token}/pdf", get(api_public_share_pdf))
+        .route("/api/templates", get(api_templates))
+        .route("/api/names", get(api_search_names))
+        .route("/api/lookup", get(api_lookup))
+        .route("/api/parse", post(api_parse))
+        .route("/api/import", post(api_import))
+        .route("/api/refactor/rename-character", post(api_rename_character))
+        .route("/api/export/pdf", post(api_export_pdf))
+        .route("/api/export/{format}", post(api_export_any))
+        .route("/api/reports/{kind}", post(api_report))
+        .route("/api/scripts", get(api_list_scripts).post(api_save_script))
+        .route(
+            "/api/scripts/{id}",
+            get(api_get_script)
+                .put(api_put_script)
+                .delete(api_delete_script),
+        )
+        .route(
+            "/api/scripts/{id}/meta",
+            get(api_get_script_meta).put(api_put_script_meta),
+        )
+        .route(
+            "/api/scripts/{id}/snapshots",
+            get(api_list_snapshots).post(api_create_snapshot),
+        )
+        .route(
+            "/api/scripts/{id}/snapshots/{snap_id}",
+            get(api_get_snapshot),
+        )
+        .route(
+            "/api/scripts/{id}/shares",
+            get(api_list_script_shares).post(api_create_script_share),
+        )
+        .route("/api/shares/{token}", delete(api_delete_share))
+        .route("/api/sprints", get(api_get_sprints).post(api_log_sprint))
+        .route("/api/assets", post(api_upload_asset))
+        .route("/api/assets/{filename}", get(api_get_asset))
+        .route("/api/plugins", get(api_list_plugins))
+        .route("/api/events", get(api_sse_events))
+        .route("/api/ws/{id}", get(api_ws_room))
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            shared.clone(),
+            optional_auth_middleware,
+        ))
+        .with_state(shared)
+}
+
+fn extract_request_token(req: &Request) -> Option<String> {
+    if let Some(tok) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    req.uri().query().and_then(|q| {
+        for kv in q.split('&') {
+            if let Some(val) = kv.strip_prefix("token=") {
+                if !val.trim().is_empty() {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+        None
+    })
+}
+
+async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthSession> {
+    if let Some(ref expected) = state.auth_token {
+        if tok == expected {
+            return Some(AuthSession {
+                username: "studio-admin".to_string(),
+                role: UserRole::Admin,
+                created_unix: 0,
+            });
+        }
+    }
+    state.sessions.read().await.get(tok).cloned()
+}
+
+async fn optional_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    // Public routes: static web assets, health, auth handshake, and read-only share links
+    if !path.starts_with("/api/")
+        || path == "/api/health"
+        || path == "/api/auth/status"
+        || path == "/api/auth/login"
+        || path.starts_with("/api/share/")
+    {
+        return next.run(req).await;
+    }
+
+    let users = load_users(&state.scripts_dir).await;
+    let auth_required = state.auth_token.is_some() || !users.is_empty();
+    let maybe_tok = extract_request_token(&req);
+    let resolved_session = match maybe_tok {
+        Some(ref t) => resolve_session_from_token(&state, t).await,
+        None => None,
+    };
+
+    if !auth_required {
+        let session = resolved_session.unwrap_or(AuthSession {
+            username: "local".to_string(),
+            role: UserRole::Admin,
+            created_unix: 0,
+        });
+        req.extensions_mut().insert(session);
+        return next.run(req).await;
+    }
+
+    let Some(session) = resolved_session else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized: valid login session or MD2SCRIPT_AUTH_TOKEN required",
+        )
+            .into_response();
+    };
+
+    // Role-based access control (Viewer = read/export only; Editor = write scripts; Admin = manage users)
+    match session.role {
+        UserRole::Viewer => {
+            let viewer_allowed = method == Method::GET
+                || path == "/api/parse"
+                || path.starts_with("/api/export/")
+                || path.starts_with("/api/reports/")
+                || path == "/api/auth/logout";
+            if !viewer_allowed {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Forbidden: viewer role has read-only access",
+                )
+                    .into_response();
+            }
+        }
+        UserRole::Editor => {
+            if path.starts_with("/api/auth/users") && method != Method::GET {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Forbidden: admin role required to manage user accounts",
+                )
+                    .into_response();
+            }
+        }
+        UserRole::Admin => {}
+    }
+
+    req.extensions_mut().insert(session);
+    next.run(req).await
+}
+
+pub async fn ensure_scripts_dir(dir: &Path) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    let mut rd = tokio::fs::read_dir(dir).await?;
+    let mut has_script = false;
+    while let Some(entry) = rd.next_entry().await? {
+        if is_script_file(&entry.path()) {
+            has_script = true;
+            break;
+        }
+    }
+    if !has_script {
+        let starter = dir.join("the-glass-horizon.fountain");
+        tokio::fs::write(starter, FEATURE_FILM_TEMPLATE).await?;
+    }
+    let _ = ensure_plugins_dir(Path::new("plugins")).await;
+    Ok(())
+}
+
+async fn serve_static_asset(
+    web_dir: &Path,
+    filename: &str,
+    fallback: &'static str,
+    mime: &'static str,
+) -> Response {
+    let disk_path = web_dir.join(filename);
+    let body = tokio::fs::read_to_string(disk_path)
+        .await
+        .unwrap_or_else(|_| fallback.to_string());
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
+}
+
+async fn serve_index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let disk_path = state.web_dir.join("index.html");
+    if let Ok(text) = tokio::fs::read_to_string(disk_path).await {
+        Html(text)
+    } else {
+        Html(EMBEDDED_INDEX_HTML.to_string())
+    }
+}
+
+async fn serve_styles(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "styles.css", EMBEDDED_STYLES_CSS, "text/css; charset=utf-8").await
+}
+async fn serve_app_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "app.js", EMBEDDED_APP_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_corkboard_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "corkboard.js", EMBEDDED_CORKBOARD_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_timeline_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "timeline.js", EMBEDDED_TIMELINE_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_analytics_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "analytics.js", EMBEDDED_ANALYTICS_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_overview_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "overview.js", EMBEDDED_OVERVIEW_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_modals_js(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "modals.js", EMBEDDED_MODALS_JS, "application/javascript; charset=utf-8").await
+}
+async fn serve_manifest(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "manifest.json", EMBEDDED_MANIFEST_JSON, "application/manifest+json").await
+}
+async fn serve_sw(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "sw.js", EMBEDDED_SW_JS, "application/javascript; charset=utf-8").await
+}
+
+async fn serve_plugin_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let safe = sanitize_filename(&filename);
+    if !safe.ends_with(".js") {
+        return Err((StatusCode::BAD_REQUEST, "Invalid plugin file".into()));
+    }
+    let code = tokio::fs::read_to_string(state.plugins_dir.join(safe))
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Plugin not found".into()))?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        code,
+    )
+        .into_response())
+}
+
+async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let has_users = !load_users(&state.scripts_dir).await.is_empty();
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "md2script-rust",
+        "fountain_spec": "1.1",
+        "auth_required": state.auth_token.is_some() || has_users,
+        "has_users": has_users,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn api_auth_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let users = load_users(&state.scripts_dir).await;
+    let auth_required = state.auth_token.is_some() || !users.is_empty();
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.trim());
+
+    let session = match bearer {
+        Some(t) if !t.is_empty() => resolve_session_from_token(&state, t).await,
+        _ => None,
+    };
+
+    Json(serde_json::json!({
+        "auth_required": auth_required,
+        "has_users": !users.is_empty(),
+        "authenticated": !auth_required || session.is_some(),
+        "username": session.as_ref().map(|s| s.username.as_str()).unwrap_or(if auth_required { "" } else { "local" }),
+        "role": session.as_ref().map(|s| s.role).unwrap_or(UserRole::Admin),
+    }))
+}
+
+async fn api_auth_login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // 1. Direct shared studio token login
+    if let Some(ref provided_tok) = req.token.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Some(ref expected) = state.auth_token {
+            if provided_tok.trim() == expected {
+                return Ok(Json(serde_json::json!({
+                    "token": expected,
+                    "username": "studio-admin",
+                    "role": UserRole::Admin,
+                })));
+            }
+        }
+    }
+
+    // 2. Multi-user account login (username + salted SHA-256 password)
+    if let (Some(u), Some(p)) = (req.username.as_deref(), req.password.as_deref()) {
+        if let Some(user) = verify_user_credentials(&state.scripts_dir, u, p).await {
+            let session_tok = format!("sess_{}", Uuid::new_v4().simple());
+            let sess = AuthSession {
+                username: user.username.clone(),
+                role: user.role,
+                created_unix: Utc::now().timestamp() as u64,
+            };
+            state
+                .sessions
+                .write()
+                .await
+                .insert(session_tok.clone(), sess);
+            return Ok(Json(serde_json::json!({
+                "token": session_tok,
+                "username": user.username,
+                "role": user.role,
+            })));
+        }
+        // Fallback: allow entering MD2SCRIPT_AUTH_TOKEN inside the password box when username is empty/admin
+        if let Some(ref expected) = state.auth_token {
+            if p.trim() == expected {
+                return Ok(Json(serde_json::json!({
+                    "token": expected,
+                    "username": "studio-admin",
+                    "role": UserRole::Admin,
+                })));
+            }
+        }
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Invalid username, password, or access token".into(),
+    ))
+}
+
+async fn api_auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    if let Some(tok) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.trim())
+    {
+        state.sessions.write().await.remove(tok);
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_list_users(State(state): State<Arc<AppState>>) -> Json<Vec<UserSummary>> {
+    Json(list_users(&state.scripts_dir).await)
+}
+
+async fn api_upsert_user(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<AuthSession>,
+    Json(req): Json<UpsertUserRequest>,
+) -> Result<Json<UserSummary>, (StatusCode, String)> {
+    let existing = load_users(&state.scripts_dir).await;
+    if !existing.is_empty() && session.role != UserRole::Admin {
+        return Err((StatusCode::FORBIDDEN, "Admin role required".into()));
+    }
+    let role = if existing.is_empty() {
+        // Ensure first created account is always an Admin so user cannot lock themselves out
+        UserRole::Admin
+    } else {
+        req.role
+    };
+    let created = create_or_update_user(&state.scripts_dir, &req.username, &req.password, role)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(created))
+}
+
+async fn api_delete_user(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<AuthSession>,
+    AxumPath(username): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if session.role != UserRole::Admin {
+        return Err((StatusCode::FORBIDDEN, "Admin role required".into()));
+    }
+    let deleted = delete_user(&state.scripts_dir, &username)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn api_list_script_shares(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Vec<ShareLink>> {
+    let slug = sanitize_slug(&id);
+    Json(list_share_links_for_script(&state.scripts_dir, &slug).await)
+}
+
+async fn api_create_script_share(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<AuthSession>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateShareRequest>,
+) -> Result<Json<ShareLink>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    if resolve_existing_script(&state.scripts_dir, &slug)
+        .await
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Save script '{}' before creating a share link", slug),
+        ));
+    }
+    let link = create_share_link(
+        &state.scripts_dir,
+        &slug,
+        req.label.as_deref().unwrap_or("Table Read Share"),
+        &session.username,
+    )
+    .await
+    .map_err(internal_err)?;
+    Ok(Json(link))
+}
+
+async fn api_delete_share(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let deleted = delete_share_link(&state.scripts_dir, &token)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn api_public_share_json(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let share = resolve_share_link(&state.scripts_dir, &token)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(internal_err)?;
+    let title = infer_script_title(&content, &share.script_id);
+    let doc = parse_fountain(&content);
+    let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
+
+    Ok(Json(serde_json::json!({
+        "script_id": share.script_id,
+        "title": title,
+        "label": share.label,
+        "created_at": share.created_at,
+        "readonly": true,
+        "content": content,
+        "laid_out": laid,
+    })))
+}
+
+async fn api_public_share_pdf(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let share = resolve_share_link(&state.scripts_dir, &token)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(internal_err)?;
+    let doc = parse_fountain(&content);
+    let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
+    let pdf = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
+    Ok(build_download_response(
+        "application/pdf",
+        "inline",
+        &format!("{}.pdf", share.script_id),
+        pdf,
+    ))
+}
+
+async fn serve_public_share_page(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Html<String>, (StatusCode, String)> {
+    let share = resolve_share_link(&state.scripts_dir, &token)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Share link invalid or expired".into()))?;
+    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(internal_err)?;
+    let mut rendered = export_html(&content, LayoutOptions::default());
+    let banner = format!(
+        r#"<div style="position:sticky;top:0;z-index:20;background:#161920;color:#e8ecf4;padding:10px 20px;display:flex;justify-content:space-between;align-items:center;font-family:system-ui,sans-serif;border-bottom:1px solid #2b313f">
+          <div><strong>🎬 md2script Read-Only Share</strong> · {}</div>
+          <a href="/api/share/{}/pdf" style="background:#e5a93c;color:#111;padding:6px 12px;border-radius:5px;text-decoration:none;font-weight:600;font-size:13px">Download PDF</a>
+        </div>"#,
+        share.label.replace('<', "&lt;"),
+        share.token
+    );
+    rendered = rendered.replacen("<body>", &format!("<body>{}", banner), 1);
+    Ok(Html(rendered))
+}
+
+async fn api_templates() -> Json<Vec<ScriptTemplate>> {
+    Json(builtin_templates())
+}
+
+async fn api_search_names(Query(q): Query<NameQuery>) -> Json<NameSearchResponse> {
+    let res = search_character_names(
+        q.q.as_deref().unwrap_or(""),
+        q.origin.as_deref(),
+        q.gender.as_deref(),
+        q.limit.unwrap_or(60),
+        q.seed.unwrap_or(0),
+    );
+    Json(res)
+}
+
+async fn api_lookup(Query(q): Query<LookupQuery>) -> Json<LookupResponse> {
+    Json(lookup_word(q.q.as_deref().unwrap_or("")))
+}
+
+async fn resolve_baseline_and_changed(
+    state: &AppState,
+    script_id: Option<&str>,
+    compare_against: Option<&str>,
+    compare_snapshot_id: Option<&str>,
+    current_content: &str,
+) -> (Option<String>, HashSet<usize>) {
+    if let Some(old_text) = compare_against {
+        let changed = compute_changed_lines(old_text, current_content);
+        return (Some(old_text.to_string()), changed);
+    }
+    if let (Some(sid), Some(snap_id)) = (script_id, compare_snapshot_id) {
+        let slug = sanitize_slug(sid);
+        if let Some(snap) = get_snapshot(&state.scripts_dir, &slug, snap_id).await {
+            let changed = compute_changed_lines(&snap.content, current_content);
+            return (Some(snap.content), changed);
+        }
+    }
+    (None, HashSet::new())
+}
+
+async fn api_parse(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ParseRequest>,
+) -> Json<ParseResponse> {
+    let doc = parse_fountain(&req.content);
+    let (baseline_opt, changed_set) = resolve_baseline_and_changed(
+        &state,
+        req.script_id.as_deref(),
+        req.compare_against.as_deref(),
+        req.compare_snapshot_id.as_deref(),
+        &req.content,
+    )
+    .await;
+
+    let mut groups = req.character_groups;
+    let mut opts = req.options;
+    if let Some(ref sid) = req.script_id {
+        let meta = load_script_meta(&state.scripts_dir, &sanitize_slug(sid)).await;
+        if groups.is_empty() {
+            groups = meta.character_groups;
+        }
+        if opts.custom_pages.is_empty() && !meta.custom_pages.is_empty() {
+            opts.custom_pages = meta.custom_pages;
+        }
+    }
+
+    let anchors = match (&baseline_opt, opts.lock_pages) {
+        (Some(old_src), true) => compute_locked_page_anchors(old_src, &req.content, &opts),
+        _ => BTreeMap::new(),
+    };
+
+    let laid = layout_script_full(&doc, opts, &changed_set, &anchors);
+    let analytics = analyze_script(&doc, &laid, &groups);
+    let grammar = analyze_grammar(&req.content);
+    Json(ParseResponse {
+        laid_out: laid,
+        analytics,
+        grammar: Some(grammar),
+    })
+}
+
+async fn api_import(
+    Json(req): Json<ImportRequest>,
+) -> Result<Json<ImportResponse>, (StatusCode, String)> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(req.data_base64.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {}", e)))?;
+
+    let lower = req.filename.to_ascii_lowercase();
+    let detected = if lower.ends_with(".pdf") {
+        "PDF Melter"
+    } else if lower.ends_with(".fdx") {
+        "Final Draft (.fdx)"
+    } else if lower.ends_with(".docx") {
+        "Word Document (.docx)"
+    } else if lower.ends_with(".fadein") {
+        "Fade In (.fadein)"
+    } else if lower.ends_with(".celtx") {
+        "Celtx (.celtx)"
+    } else if lower.ends_with(".astx") {
+        "Adobe Story (.astx)"
+    } else if lower.ends_with(".textbundle") || lower.ends_with(".highland") {
+        "TextBundle / Highland"
+    } else {
+        "Fountain / Plain Text"
+    };
+
+    if lower.ends_with(".textbundle") || lower.ends_with(".highland") {
+        let (fountain, shelf_json) =
+            import_textbundle(&raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(Json(ImportResponse {
+            fountain,
+            shelf_json,
+            detected_format: detected.to_string(),
+        }));
+    }
+
+    let fountain = import_any_to_fountain(&req.filename, &raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    Ok(Json(ImportResponse {
+        fountain,
+        shelf_json: None,
+        detected_format: detected.to_string(),
+    }))
+}
+
+async fn api_rename_character(
+    Json(req): Json<RenameCharacterRequest>,
+) -> Json<RenameCharacterResponse> {
+    let (content, replacements) = rename_character(&req.content, &req.old_name, &req.new_name);
+    Json(RenameCharacterResponse {
+        content,
+        replacements,
+    })
+}
+
+async fn api_export_pdf(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportQuery>,
+    Json(req): Json<ExportRequest>,
+) -> Response {
+    let doc = parse_fountain(&req.content);
+    let (baseline_opt, changed_set) = resolve_baseline_and_changed(
+        &state,
+        req.script_id.as_deref(),
+        req.compare_against.as_deref(),
+        req.compare_snapshot_id.as_deref(),
+        &req.content,
+    )
+    .await;
+    let mut opts = req.options;
+    if opts.custom_pages.is_empty() {
+        if let Some(ref sid) = req.script_id {
+            let meta = load_script_meta(&state.scripts_dir, &sanitize_slug(sid)).await;
+            opts.custom_pages = meta.custom_pages;
+        }
+    }
+    let anchors = match (&baseline_opt, opts.lock_pages) {
+        (Some(old_src), true) => compute_locked_page_anchors(old_src, &req.content, &opts),
+        _ => BTreeMap::new(),
+    };
+    let laid = layout_script_full(&doc, opts, &changed_set, &anchors);
+    let pdf_bytes = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
+
+    let raw_name = req
+        .filename
+        .or_else(|| doc.title_value("title"))
+        .unwrap_or_else(|| "screenplay".to_string());
+    let clean_slug = sanitize_slug(&raw_name);
+    let pdf_filename = format!("{}.pdf", clean_slug);
+
+    let disp_mode = match query.disposition.as_deref() {
+        Some("inline") => "inline",
+        _ => "attachment",
+    };
+
+    build_download_response("application/pdf", disp_mode, &pdf_filename, pdf_bytes)
+}
+
+async fn api_export_any(
+    State(state): State<Arc<AppState>>,
+    AxumPath(format): AxumPath<String>,
+    Query(query): Query<ExportQuery>,
+    Json(req): Json<ExportRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let doc = parse_fountain(&req.content);
+    let raw_name = req
+        .filename
+        .clone()
+        .or_else(|| doc.title_value("title"))
+        .unwrap_or_else(|| "screenplay".to_string());
+    let slug = sanitize_slug(&raw_name);
+    let disp = match query.disposition.as_deref() {
+        Some("inline") => "inline",
+        _ => "attachment",
+    };
+
+    match format.to_ascii_lowercase().as_str() {
+        "pdf" => Ok(api_export_pdf(State(state), Query(query), Json(req)).await),
+        "epub" => {
+            let epub = export_epub(&doc).map_err(internal_err)?;
+            Ok(build_download_response(
+                "application/epub+zip",
+                "attachment",
+                &format!("{}.epub", slug),
+                epub,
+            ))
+        }
+        "docx" => {
+            let docx = export_docx(&doc).map_err(internal_err)?;
+            Ok(build_download_response(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "attachment",
+                &format!("{}.docx", slug),
+                docx,
+            ))
+        }
+        "fdx" => {
+            let xml = export_fdx(&doc).map_err(internal_err)?;
+            Ok(build_download_response(
+                "application/xml; charset=utf-8",
+                disp,
+                &format!("{}.fdx", slug),
+                xml.into_bytes(),
+            ))
+        }
+        "html" => {
+            let html = export_html(&req.content, req.options);
+            Ok(build_download_response(
+                "text/html; charset=utf-8",
+                disp,
+                &format!("{}.html", slug),
+                html.into_bytes(),
+            ))
+        }
+        "rtf" => {
+            let rtf = export_rtf(&doc);
+            Ok(build_download_response(
+                "application/rtf",
+                disp,
+                &format!("{}.rtf", slug),
+                rtf.into_bytes(),
+            ))
+        }
+        "txt" => {
+            let txt = export_formatted_txt(&req.content, req.options);
+            Ok(build_download_response(
+                "text/plain; charset=utf-8",
+                disp,
+                &format!("{}.txt", slug),
+                txt.into_bytes(),
+            ))
+        }
+        "textbundle" | "highland" => {
+            let zip = export_textbundle(&req.content, req.shelf_json.as_deref())
+                .map_err(internal_err)?;
+            let ext = if format.eq_ignore_ascii_case("highland") {
+                "highland"
+            } else {
+                "textbundle.zip"
+            };
+            Ok(build_download_response(
+                "application/zip",
+                "attachment",
+                &format!("{}.{}", slug, ext),
+                zip,
+            ))
+        }
+        "watermark-batch" => {
+            if req.recipients.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Provide at least one recipient name for batch watermarking".into(),
+                ));
+            }
+            let (_base, changed_set) = resolve_baseline_and_changed(
+                &state,
+                req.script_id.as_deref(),
+                req.compare_against.as_deref(),
+                req.compare_snapshot_id.as_deref(),
+                &req.content,
+            )
+            .await;
+            let zip = render_watermarked_batch_zip(
+                &doc,
+                &req.options,
+                &changed_set,
+                &slug,
+                &req.recipients,
+            )
+            .map_err(internal_err)?;
+            Ok(build_download_response(
+                "application/zip",
+                "attachment",
+                &format!("{}-watermarked-batch.zip", slug),
+                zip,
+            ))
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported export format '{}'", other),
+        )),
+    }
+}
+
+async fn api_report(
+    State(state): State<Arc<AppState>>,
+    AxumPath(kind_str): AxumPath<String>,
+    Query(query): Query<ExportQuery>,
+    Json(req): Json<ParseRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let kind = ReportKind::from_slug(&kind_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("Unknown report '{}'", kind_str)))?;
+    let doc = parse_fountain(&req.content);
+    let mut groups = req.character_groups;
+    if groups.is_empty() {
+        if let Some(ref sid) = req.script_id {
+            groups = load_script_meta(&state.scripts_dir, &sanitize_slug(sid))
+                .await
+                .character_groups;
+        }
+    }
+    let laid = layout_script_with_changed_set(&doc, req.options, &HashSet::new());
+    let analytics = analyze_script(&doc, &laid, &groups);
+    let fmt = query.format.as_deref().unwrap_or("pdf");
+    let disp = query.disposition.as_deref().unwrap_or("attachment");
+    let report = generate_breakdown_report(
+        kind,
+        fmt,
+        &doc,
+        &laid,
+        &analytics,
+        query.character.as_deref(),
+    );
+    Ok(build_download_response(
+        report.content_type,
+        disp,
+        &report.filename,
+        report.bytes,
+    ))
+}
+
+async fn api_list_scripts(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<SavedScriptSummary>>, (StatusCode, String)> {
+    let mut rd = tokio::fs::read_dir(&state.scripts_dir)
+        .await
+        .map_err(internal_err)?;
+    let mut items = Vec::new();
+
+    while let Some(entry) = rd.next_entry().await.map_err(internal_err)? {
+        let path = entry.path();
+        if !is_script_file(&path) {
+            continue;
+        }
+        let meta = entry.metadata().await.map_err(internal_err)?;
+        let updated_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.fountain")
+            .to_string();
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("script")
+            .to_string();
+        let content = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+        let title = infer_script_title(&content, &id);
+        let ws_meta = load_script_meta(&state.scripts_dir, &id).await;
+
+        items.push(SavedScriptSummary {
+            id,
+            filename,
+            title,
+            project: ws_meta.project,
+            episode_code: ws_meta.episode_code,
+            updated_unix,
+            size_bytes: meta.len(),
+        });
+    }
+
+    items.sort_by(|a, b| {
+        a.project
+            .cmp(&b.project)
+            .then_with(|| b.updated_unix.cmp(&a.updated_unix))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(Json(items))
+}
+
+async fn api_get_script(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    let path = resolve_existing_script(&state.scripts_dir, &slug)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Script '{}' not found", slug)))?;
+
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(internal_err)?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("script.fountain")
+        .to_string();
+    let title = infer_script_title(&content, &slug);
+    let meta = load_script_meta(&state.scripts_dir, &slug).await;
+
+    Ok(Json(SavedScriptDetail {
+        id: slug,
+        filename,
+        title,
+        content,
+        meta,
+    }))
+}
+
+async fn api_save_script(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveScriptRequest>,
+) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    let base_name = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| infer_script_title(&req.content, "untitled-script"));
+    let slug = sanitize_slug(&base_name);
+    if let Some(proj) = req.project {
+        let mut meta = load_script_meta(&state.scripts_dir, &slug).await;
+        meta.project = proj;
+        let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
+    }
+    write_script_to_disk(&state.scripts_dir, &slug, &req.content).await
+}
+
+async fn api_put_script(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SaveScriptRequest>,
+) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    if let Some(proj) = req.project {
+        let mut meta = load_script_meta(&state.scripts_dir, &slug).await;
+        meta.project = proj;
+        let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
+    }
+    write_script_to_disk(&state.scripts_dir, &slug, &req.content).await
+}
+
+async fn api_delete_script(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    let path = resolve_existing_script(&state.scripts_dir, &slug)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Script '{}' not found", slug)))?;
+    tokio::fs::remove_file(path).await.map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "deleted": slug })))
+}
+
+async fn api_get_script_meta(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<ScriptWorkspaceMeta> {
+    let slug = sanitize_slug(&id);
+    Json(load_script_meta(&state.scripts_dir, &slug).await)
+}
+
+async fn api_put_script_meta(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(meta): Json<ScriptWorkspaceMeta>,
+) -> Result<Json<ScriptWorkspaceMeta>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    save_script_meta(&state.scripts_dir, &slug, &meta)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(meta))
+}
+
+async fn api_list_snapshots(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Vec<SnapshotSummary>> {
+    let slug = sanitize_slug(&id);
+    Json(list_snapshots(&state.scripts_dir, &slug).await)
+}
+
+async fn api_create_snapshot(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateSnapshotRequest>,
+) -> Result<Json<SnapshotRecord>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    let _ = write_script_to_disk(&state.scripts_dir, &slug, &req.content).await?;
+    let snap = create_snapshot(
+        &state.scripts_dir,
+        &slug,
+        &req.label,
+        req.revision_color,
+        &req.content,
+    )
+    .await
+    .map_err(internal_err)?;
+    Ok(Json(snap))
+}
+
+async fn api_get_snapshot(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, snap_id)): AxumPath<(String, String)>,
+) -> Result<Json<SnapshotRecord>, (StatusCode, String)> {
+    let slug = sanitize_slug(&id);
+    let snap = get_snapshot(&state.scripts_dir, &slug, &snap_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Snapshot not found".into()))?;
+    Ok(Json(snap))
+}
+
+async fn api_get_sprints(State(state): State<Arc<AppState>>) -> Json<SprintTracker> {
+    Json(load_sprints(&state.scripts_dir).await)
+}
+
+async fn api_log_sprint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LogSprintRequest>,
+) -> Result<Json<SprintTracker>, (StatusCode, String)> {
+    let mut tracker = load_sprints(&state.scripts_dir).await;
+    if let Some(wg) = req.daily_word_goal {
+        tracker.daily_word_goal = wg.max(50);
+    }
+    if let Some(pg) = req.daily_page_goal {
+        tracker.daily_page_goal = pg.max(1);
+    }
+    if req.duration_minutes > 0 || req.words_delta != 0 {
+        let now = Utc::now();
+        tracker.sessions.push(SprintEntry {
+            id: Uuid::new_v4().to_string(),
+            date: now.format("%Y-%m-%d").to_string(),
+            script_id: sanitize_slug(&req.script_id),
+            duration_minutes: req.duration_minutes,
+            words_delta: req.words_delta,
+            total_words: req.total_words,
+            created_at: now.to_rfc3339(),
+        });
+    }
+    save_sprints(&state.scripts_dir, &tracker)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(tracker))
+}
+
+async fn api_upload_asset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AssetUploadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(req.data_base64.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {}", e)))?;
+    let safe_name = format!(
+        "{}-{}",
+        &Uuid::new_v4().to_string()[..8],
+        sanitize_filename(&req.filename)
+    );
+    let assets_dir = state.scripts_dir.join(".workspace").join("assets");
+    tokio::fs::create_dir_all(&assets_dir)
+        .await
+        .map_err(internal_err)?;
+    tokio::fs::write(assets_dir.join(&safe_name), raw)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({
+        "filename": safe_name,
+        "url": format!("/api/assets/{}", safe_name),
+    })))
+}
+
+async fn api_get_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let safe = sanitize_filename(&filename);
+    let path = state
+        .scripts_dir
+        .join(".workspace")
+        .join("assets")
+        .join(&safe);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Asset not found".into()))?;
+    let mime = if safe.ends_with(".png") {
+        "image/png"
+    } else if safe.ends_with(".jpg") || safe.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if safe.ends_with(".webp") {
+        "image/webp"
+    } else if safe.ends_with(".gif") {
+        "image/gif"
+    } else if safe.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+}
+
+async fn api_list_plugins(State(state): State<Arc<AppState>>) -> Json<Vec<PluginDescriptor>> {
+    Json(list_plugins(&state.plugins_dir).await)
+}
+
+async fn api_sse_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = state.fs_events_tx.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => return Some((Ok(SseEvent::default().data(msg)), rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn api_ws_room(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let room_id = sanitize_slug(&id);
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state, room_id))
+}
+
+async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: String) {
+    let initial_disk = match resolve_existing_script(&state.scripts_dir, &room_id).await {
+        Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    let (tx, cur_rev, cur_cursors) = {
+        let mut rooms = state.rooms.write().await;
+        let room = rooms.entry(room_id.clone()).or_insert_with(|| {
+            let (tx, _) = broadcast::channel(128);
+            RoomState {
+                tx,
+                revision: 1,
+                content: initial_disk.clone(),
+                history: vec![(1, initial_disk)],
+                cursors: HashMap::new(),
+            }
+        });
+        let list: Vec<PeerCursor> = room.cursors.values().cloned().collect();
+        (room.tx.clone(), room.revision, list)
+    };
+    let mut rx = tx.subscribe();
+
+    let welcome = serde_json::json!({
+        "type": "joined",
+        "room": room_id,
+        "peers": tx.receiver_count(),
+        "revision": cur_rev,
+        "cursors": cur_cursors,
+    })
+    .to_string();
+    let _ = socket.send(Message::Text(welcome.into())).await;
+    let _ = tx.send(
+        serde_json::json!({
+            "type": "peers",
+            "peers": tx.receiver_count(),
+        })
+        .to_string(),
+    );
+
+    let mut tracked_client_id: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let raw_str = txt.to_string();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_str) {
+                            let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(cid) = val.get("sender").and_then(|v| v.as_str()) {
+                                tracked_client_id = Some(cid.to_string());
+                            }
+
+                            match msg_type {
+                                "content_sync" => {
+                                    let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let incoming_content = val.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let base_rev = val.get("base_revision").and_then(|v| v.as_u64());
+
+                                    let broadcast_payload = {
+                                        let mut rooms = state.rooms.write().await;
+                                        if let Some(room) = rooms.get_mut(&room_id) {
+                                            let did_merge;
+                                            let next_content = match base_rev {
+                                                Some(br) if br < room.revision && !room.content.is_empty() => {
+                                                    let base_snap = room
+                                                        .history
+                                                        .iter()
+                                                        .find(|(r, _)| *r == br)
+                                                        .map(|(_, c)| c.as_str())
+                                                        .or_else(|| room.history.first().map(|(_, c)| c.as_str()))
+                                                        .unwrap_or(&room.content);
+                                                    did_merge = true;
+                                                    three_way_merge_lines(base_snap, &room.content, &incoming_content)
+                                                }
+                                                _ => {
+                                                    did_merge = false;
+                                                    incoming_content
+                                                }
+                                            };
+                                            room.revision += 1;
+                                            room.content = next_content.clone();
+                                            room.history.push((room.revision, next_content.clone()));
+                                            if room.history.len() > 36 {
+                                                room.history.remove(0);
+                                            }
+                                            serde_json::json!({
+                                                "type": "content_sync",
+                                                "sender": sender,
+                                                "revision": room.revision,
+                                                "merged": did_merge,
+                                                "content": next_content,
+                                            })
+                                            .to_string()
+                                        } else {
+                                            raw_str
+                                        }
+                                    };
+                                    let _ = tx.send(broadcast_payload);
+                                }
+                                "cursor_move" => {
+                                    let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    if !sender.is_empty() {
+                                        let username = val.get("username").and_then(|v| v.as_str()).unwrap_or("Writer").to_string();
+                                        let color = val.get("color").and_then(|v| v.as_str()).unwrap_or("#5cc8ff").to_string();
+                                        let line = val.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                                        let col = val.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+
+                                        let cursors_msg = {
+                                            let mut rooms = state.rooms.write().await;
+                                            if let Some(room) = rooms.get_mut(&room_id) {
+                                                room.cursors.insert(
+                                                    sender.clone(),
+                                                    PeerCursor {
+                                                        client_id: sender,
+                                                        username,
+                                                        color,
+                                                        line,
+                                                        col,
+                                                    },
+                                                );
+                                                let list: Vec<&PeerCursor> = room.cursors.values().collect();
+                                                Some(serde_json::json!({ "type": "cursors", "cursors": list }).to_string())
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(m) = cursors_msg {
+                                            let _ = tx.send(m);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let _ = tx.send(raw_str);
+                                }
+                            }
+                        } else {
+                            let _ = tx.send(raw_str);
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+            broadcast_msg = rx.recv() => {
+                match broadcast_msg {
+                    Ok(msg) => {
+                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    if let Some(cid) = tracked_client_id {
+        let mut rooms = state.rooms.write().await;
+        if let Some(room) = rooms.get_mut(&room_id) {
+            room.cursors.remove(&cid);
+            let list: Vec<&PeerCursor> = room.cursors.values().collect();
+            let _ = tx.send(serde_json::json!({ "type": "cursors", "cursors": list }).to_string());
+        }
+    }
+
+    let _ = tx.send(
+        serde_json::json!({
+            "type": "peers",
+            "peers": tx.receiver_count().saturating_sub(1),
+        })
+        .to_string(),
+    );
+}
+
+fn build_download_response(
+    content_type: &str,
+    disp_mode: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        format!("{}; filename=\"{}\"", disp_mode, filename)
+            .parse()
+            .unwrap(),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn write_script_to_disk(
+    dir: &Path,
+    slug: &str,
+    content: &str,
+) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    tokio::fs::create_dir_all(dir).await.map_err(internal_err)?;
+    let path = resolve_existing_script(dir, slug)
+        .await
+        .unwrap_or_else(|| dir.join(format!("{}.fountain", slug)));
+
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(internal_err)?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("script.fountain")
+        .to_string();
+    let title = infer_script_title(content, slug);
+    let meta = load_script_meta(dir, slug).await;
+
+    Ok(Json(SavedScriptDetail {
+        id: slug.to_string(),
+        filename,
+        title,
+        content: content.to_string(),
+        meta,
+    }))
+}
+
+async fn resolve_existing_script(dir: &Path, slug: &str) -> Option<PathBuf> {
+    for ext in ["fountain", "md"] {
+        let candidate = dir.join(format!("{}.{}", slug, ext));
+        if tokio::fs::metadata(&candidate).await.is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_script_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("fountain" | "md")
+    )
+}
+
+fn infer_script_title(content: &str, fallback: &str) -> String {
+    let doc = parse_fountain(content);
+    if let Some(raw_title) = doc.title_value("title") {
+        let first_line = raw_title.lines().next().unwrap_or("").trim();
+        let plain: String = crate::fountain::parse_inline_spans(first_line)
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        if !plain.trim().is_empty() {
+            return plain.trim().to_string();
+        }
+    }
+    fallback.replace('-', " ")
+}
+
+pub fn sanitize_slug(input: &str) -> String {
+    let plain: String = crate::fountain::parse_inline_spans(input)
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in plain.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "screenplay".to_string()
+    } else {
+        out.chars().take(64).collect()
+    }
+}
+
+fn sanitize_filename(input: &str) -> String {
+    let name = Path::new(input)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if clean.is_empty() || clean.starts_with('.') {
+        format!("asset{}", clean)
+    } else {
+        clean
+    }
+}
+
+fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}

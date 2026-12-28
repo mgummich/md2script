@@ -1,0 +1,9 @@
+{
+  "name": "md2script — Open-Source Screenwriting Studio",
+  "short_name": "md2script",
+  "description": "Self-hosted Fountain 1.1 screenwriting studio, corkboard, analytics, and PDF production suite.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#161920"
+}

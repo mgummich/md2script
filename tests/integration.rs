@@ -1,0 +1,938 @@
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use base64::Engine;
+use md2script::fountain::parse_fountain;
+use md2script::interop::{export_fdx, import_fdx};
+use md2script::server::{build_router, ensure_scripts_dir, AppState, ParseResponse};
+use md2script::templates::{builtin_templates, FEATURE_FILM_TEMPLATE};
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn full_screenwriting_suite_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!("md2script-suite-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    ensure_scripts_dir(&tmp_dir).await.unwrap();
+
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    // 1. Studio index & modular JS assets serve cleanly
+    for uri in ["/", "/styles.css", "/app.js", "/corkboard.js", "/timeline.js", "/analytics.js", "/overview.js", "/modals.js"] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "Asset {} failed", uri);
+    }
+
+    // 2. All builtin templates parse, analyze, and export to PDF
+    let mut sample_pdf_bytes = Vec::new();
+    for tpl in builtin_templates() {
+        let payload = serde_json::json!({
+            "content": tpl.content,
+            "options": {
+                "paper_size": "letter",
+                "script_mode": "screenplay",
+                "include_title_page": true,
+                "show_scene_numbers": true
+            }
+        });
+
+        let parse_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parse")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_res.status(), StatusCode::OK);
+        let body = to_bytes(parse_res.into_body(), 8 * 1024 * 1024).await.unwrap();
+        let parsed: ParseResponse = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.laid_out.pages.len() >= 2);
+        assert!(!parsed.laid_out.outline.is_empty());
+        assert!(!parsed.analytics.page_balance.is_empty());
+
+        let pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_res.status(), StatusCode::OK);
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 8 * 1024 * 1024).await.unwrap().to_vec();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        if tpl.id == "feature-film" {
+            sample_pdf_bytes = pdf_bytes;
+        }
+    }
+
+    // 3. Highland-style PDF Melting round-trip (PDF -> Fountain via /api/import)
+    let b64_pdf = base64::engine::general_purpose::STANDARD.encode(&sample_pdf_bytes);
+    let melt_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/import")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "filename": "the-glass-horizon.pdf",
+                        "data_base64": b64_pdf
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(melt_res.status(), StatusCode::OK);
+    let melt_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(melt_res.into_body(), 4 * 1024 * 1024).await.unwrap())
+            .unwrap();
+    let melted_fountain = melt_json["fountain"].as_str().unwrap();
+    assert!(melted_fountain.contains("THE GLASS HORIZON"));
+    assert!(melted_fountain.contains("ROSS ICE SHELF"));
+    assert!(melted_fountain.contains("NADIA"));
+    assert!(melted_fountain.contains("TOMAS ^"));
+
+    // 4. Final Draft (.fdx) round-trip
+    let orig_doc = parse_fountain(FEATURE_FILM_TEMPLATE);
+    let fdx_xml = export_fdx(&orig_doc).unwrap();
+    assert!(fdx_xml.contains("<FinalDraft"));
+    assert!(fdx_xml.contains("<DualDialogue>"));
+    let reimported = import_fdx(&fdx_xml).unwrap();
+    let re_doc = parse_fountain(&reimported);
+    assert!(re_doc.elements.len() >= 10);
+
+    // 5. Multi-format exports (HTML, RTF, TXT, TextBundle, Batch Watermarked ZIP)
+    for fmt in ["fdx", "html", "rtf", "txt", "textbundle", "watermark-batch"] {
+        let req_body = serde_json::json!({
+            "content": FEATURE_FILM_TEMPLATE,
+            "filename": "horizon",
+            "recipients": ["Clara Moreau", "Director Copy"]
+        });
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/export/{}", fmt))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "Export format {} failed", fmt);
+        let b = to_bytes(r.into_body(), 8 * 1024 * 1024).await.unwrap();
+        assert!(!b.is_empty());
+    }
+
+    // 6. Trelby 250k+ Name Database & AST-safe Character Rename
+    let names_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/names?q=Rostova&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names_res.status(), StatusCode::OK);
+    let names_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(names_res.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(names_val["total_database_combinations"].as_u64().unwrap() > 250_000);
+
+    let ren_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/refactor/rename-character")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": FEATURE_FILM_TEMPLATE,
+                        "old_name": "NADIA",
+                        "new_name": "ELENA"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ren_res.status(), StatusCode::OK);
+    let ren_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ren_res.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(ren_val["replacements"].as_u64().unwrap() >= 5);
+    assert!(ren_val["content"].as_str().unwrap().contains("\nELENA\n"));
+
+    // 7. Trelby AD Breakdown Reports (Scene PDF, Location CSV, Character PDF, Dialogue CSV)
+    for (kind, fmt) in [("scene", "pdf"), ("location", "csv"), ("character", "pdf"), ("dialogue", "csv")] {
+        let rep = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/reports/{}?format={}", kind, fmt))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "content": FEATURE_FILM_TEMPLATE }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.status(), StatusCode::OK);
+        let bytes = to_bytes(rep.into_body(), 4 * 1024 * 1024).await.unwrap();
+        if fmt == "pdf" {
+            assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        } else {
+            assert!(bytes.len() > 20);
+        }
+    }
+
+    // 8. Git-Backed Snapshot + Live Compare Revision '*' Margin Stars
+    let snap_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scripts/the-glass-horizon/snapshots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "label": "White Draft",
+                        "content": FEATURE_FILM_TEMPLATE
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_res.status(), StatusCode::OK);
+    let snap_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(snap_res.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let snap_id = snap_val["id"].as_str().unwrap();
+
+    let revised_script = FEATURE_FILM_TEMPLATE.replace(
+        "Then what am I listening to?",
+        "Then what on earth is transmitting from four kilometers under the shelf?",
+    );
+    let cmp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/parse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": revised_script,
+                        "script_id": "the-glass-horizon",
+                        "compare_snapshot_id": snap_id,
+                        "options": { "revision_color": "blue", "colored_pages": true }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmp_res.status(), StatusCode::OK);
+    let cmp_parsed: ParseResponse =
+        serde_json::from_slice(&to_bytes(cmp_res.into_body(), 4 * 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(!cmp_parsed.laid_out.changed_lines.is_empty());
+    assert!(cmp_parsed
+        .laid_out
+        .pages
+        .iter()
+        .any(|p| p.runs.iter().any(|r| r.role == "revision_star")));
+
+    // 9. Optional Self-Hosted Auth Token protection
+    let mut authed_state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
+    authed_state.auth_token = Some("secret-room-token".into());
+    let authed_app = build_router(authed_state);
+
+    let unauth = authed_app
+        .clone()
+        .oneshot(Request::builder().uri("/api/scripts").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_auth = authed_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, "Bearer secret-room-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_auth.status(), StatusCode::OK);
+
+    // 10. Highland Pro parity: Offline /Lookup (definitions, synonyms, rhymes), Grammar POS,
+    //     all 14 publishing modes (Times-Roman & Helvetica), and Custom Front/Back Matter PDF Pages
+    let lkp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/lookup?q=walk")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lkp_res.status(), StatusCode::OK);
+    let lkp_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(lkp_res.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(!lkp_val["synonyms"].as_array().unwrap().is_empty());
+
+    let all_modes = [
+        "screenplay",
+        "tv_drama",
+        "multicam_sitcom",
+        "stageplay",
+        "stage_musical",
+        "audio_drama",
+        "comic",
+        "graphic_novel",
+        "treatment",
+        "novel",
+        "manuscript",
+        "pitch_deck",
+        "mla_paper",
+        "general_markdown",
+    ];
+    for mode in all_modes {
+        let req_payload = serde_json::json!({
+            "content": FEATURE_FILM_TEMPLATE,
+            "options": {
+                "script_mode": mode,
+                "custom_pages": [
+                    { "id": "cp1", "title": "Preface", "position": "before_script", "content": "Director statement." },
+                    { "id": "cp2", "title": "Credits", "position": "after_script", "content": "Production notes." }
+                ]
+            }
+        });
+        let p_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parse")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_res.status(), StatusCode::OK, "Mode {} parse failed", mode);
+        let parsed: ParseResponse =
+            serde_json::from_slice(&to_bytes(p_res.into_body(), 4 * 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(parsed.grammar.is_some());
+        assert!(parsed.laid_out.pages.iter().any(|p| p.is_custom_page));
+
+        let pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_res.status(), StatusCode::OK, "Mode {} PDF failed", mode);
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("/BaseFont /Times-Roman"));
+        assert!(pdf_text.contains("/BaseFont /Helvetica"));
+    }
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+fn make_tiny_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let c = crc32(&out[start..]);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_chunk(&mut png, b"IHDR", &ihdr);
+
+    let mut raw = Vec::new();
+    for _y in 0..height {
+        raw.push(0); // filter: None
+        for _x in 0..width {
+            raw.extend_from_slice(&rgba);
+        }
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw).unwrap();
+    let idat = enc.finish().unwrap();
+    write_chunk(&mut png, b"IDAT", &idat);
+    write_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[tokio::test]
+async fn deep_engineering_upgrades_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!("md2script-deep-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    ensure_scripts_dir(&tmp_dir).await.unwrap();
+
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    // 1. TrueType /Type0 Identity-H Unicode PDF + /ToUnicode CMap PDF Melter Round-Trip
+    let unicode_script = "INT. MOSCOW STATION - NIGHT\n\nNADIA\nПривет, мир!\n\nELENA\nΚαλημέρα φίλε.\n";
+    let uni_pdf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/pdf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": unicode_script,
+                        "options": { "include_title_page": false }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uni_pdf_res.status(), StatusCode::OK);
+    let uni_pdf_bytes = to_bytes(uni_pdf_res.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    let uni_pdf_lossy = String::from_utf8_lossy(&uni_pdf_bytes);
+    if md2script::ttf_img::TrueTypeFont::load_system_unicode_monospace().is_some() {
+        assert!(uni_pdf_lossy.contains("/Subtype /Type0"));
+        assert!(uni_pdf_lossy.contains("/Identity-H"));
+        assert!(uni_pdf_lossy.contains("/ToUnicode"));
+
+        // Melt the Unicode PDF back into Fountain via /ToUnicode CMap decoder!
+        let melt_uni_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "filename": "unicode-scene.pdf",
+                            "data_base64": base64::engine::general_purpose::STANDARD.encode(&uni_pdf_bytes)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(melt_uni_res.status(), StatusCode::OK);
+        let melted_val: serde_json::Value = serde_json::from_slice(
+            &to_bytes(melt_uni_res.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let melted_txt = melted_val["fountain"].as_str().unwrap();
+        assert!(
+            melted_txt.contains("Привет, мир!"),
+            "Melted Unicode missing Cyrillic: {}",
+            melted_txt
+        );
+        assert!(
+            melted_txt.contains("Καλημέρα"),
+            "Melted Unicode missing Greek: {}",
+            melted_txt
+        );
+    }
+
+    // 2. Embedded PNG /XObject Image + Full Book Justification ('Tw') in Prose / Custom PDF Pages
+    let png_bytes = make_tiny_rgba_png(16, 12, [229, 169, 60, 255]);
+    let up_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "filename": "moodboard.png",
+                        "data_base64": base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_res.status(), StatusCode::OK);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(up_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let asset_url = up_json["url"].as_str().unwrap();
+
+    let novel_content = format!(
+        "# Chapter One\n\n![Concept Frame]({})\n\nThe ancient observatory stood atop the frozen ridge where fierce Antarctic winds swept across miles of crystalline blue ice beneath a starless winter sky, forcing the exhausted crew to brace every steel cable before midnight arrived.\n",
+        asset_url
+    );
+    let novel_pdf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/pdf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": novel_content,
+                        "options": {
+                            "script_mode": "novel",
+                            "include_title_page": false,
+                            "justify_prose": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(novel_pdf_res.status(), StatusCode::OK);
+    let novel_pdf = to_bytes(novel_pdf_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let novel_pdf_str = String::from_utf8_lossy(&novel_pdf);
+    assert!(novel_pdf_str.contains("/Subtype /Image"));
+    assert!(novel_pdf_str.contains("/SMask"));
+
+    // 3. EPUB 3 (.epub) & Word (.docx) Export + .docx Import Round-Trip
+    let epub_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/epub")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": FEATURE_FILM_TEMPLATE }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(epub_res.status(), StatusCode::OK);
+    let epub_bytes = to_bytes(epub_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    assert_eq!(&epub_bytes[0..2], b"PK");
+    assert!(String::from_utf8_lossy(&epub_bytes).contains("application/epub+zip"));
+
+    let docx_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/docx")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": FEATURE_FILM_TEMPLATE }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(docx_res.status(), StatusCode::OK);
+    let docx_bytes = to_bytes(docx_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    assert_eq!(&docx_bytes[0..2], b"PK");
+
+    let docx_imp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/import")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "filename": "horizon.docx",
+                        "data_base64": base64::engine::general_purpose::STANDARD.encode(&docx_bytes)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(docx_imp_res.status(), StatusCode::OK);
+    let docx_imp_val: serde_json::Value = serde_json::from_slice(
+        &to_bytes(docx_imp_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let reimported_docx = docx_imp_val["fountain"].as_str().unwrap();
+    assert!(reimported_docx.contains("ROSS ICE SHELF"));
+    assert!(reimported_docx.contains("NADIA"));
+
+    // 4. True Per-Page Production A-Page Locking (1 -> 1A -> 2 anchored!)
+    let mut base_lines = vec!["INT. FIRST LOCKED SCENE - DAY".to_string()];
+    for i in 1..=26 {
+        base_lines.push(format!("Baseline action beat number {} on page one.", i));
+    }
+    base_lines.push("EXT. SECOND PAGE ANCHOR SCENE - NIGHT".to_string());
+    for i in 1..=12 {
+        base_lines.push(format!("Page two locked action beat {}.", i));
+    }
+    let baseline_script = base_lines.join("\n\n");
+
+    let mut inserted_lines = vec!["INT. FIRST LOCKED SCENE - DAY".to_string()];
+    for i in 1..=26 {
+        inserted_lines.push(format!("Baseline action beat number {} on page one.", i));
+    }
+    for i in 1..=22 {
+        inserted_lines.push(format!("NEW BLUE REVISION INSERTION LINE {} SPILLING TO 1A.", i));
+    }
+    inserted_lines.push("EXT. SECOND PAGE ANCHOR SCENE - NIGHT".to_string());
+    for i in 1..=12 {
+        inserted_lines.push(format!("Page two locked action beat {}.", i));
+    }
+    let expanded_script = inserted_lines.join("\n\n");
+
+    let lock_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/parse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": expanded_script,
+                        "compare_against": baseline_script,
+                        "options": {
+                            "include_title_page": false,
+                            "lock_pages": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lock_res.status(), StatusCode::OK);
+    let lock_parsed: ParseResponse = serde_json::from_slice(
+        &to_bytes(lock_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let disp_nums: Vec<&str> = lock_parsed
+        .laid_out
+        .pages
+        .iter()
+        .map(|p| p.display_number.as_str())
+        .collect();
+    assert!(
+        disp_nums.contains(&"1A"),
+        "Expected A-page overflow 1A, got {:?}",
+        disp_nums
+    );
+    assert!(
+        disp_nums.contains(&"2"),
+        "Expected locked page 2 after 1A, got {:?}",
+        disp_nums
+    );
+    let page_two = lock_parsed
+        .laid_out
+        .pages
+        .iter()
+        .find(|p| p.display_number == "2")
+        .unwrap();
+    let p2_text: String = page_two
+        .runs
+        .iter()
+        .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        p2_text.contains("EXT. SECOND PAGE ANCHOR SCENE - NIGHT"),
+        "Locked page 2 should start at its baseline anchor scene, got: {}",
+        p2_text
+    );
+
+    // 5. Context-Sensitive POS Tagger & 3-Way Merge Verification
+    let pos = md2script::lookup::tag_tokens_in_context("Watch the broken watch.");
+    assert!(pos.contains(&("Watch".to_string(), "verb")));
+    assert!(pos.contains(&("broken".to_string(), "adjective")));
+    assert!(pos.contains(&("watch".to_string(), "noun")));
+
+    let merged = md2script::workspace::three_way_merge_lines(
+        "A\nB\nC\n",
+        "A_EDIT\nB\nC\n",
+        "A\nB\nC_EDIT\n",
+    );
+    assert_eq!(merged, "A_EDIT\nB\nC_EDIT\n");
+
+    // 6. Multi-User Accounts (Admin / Viewer RBAC) + Public Read-Only /share/{token} Links
+    let create_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "showrunner",
+                        "password": "correct-horse-battery",
+                        "role": "admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_admin.status(), StatusCode::OK);
+
+    // Now that a user exists, unauthenticated API access must return 401
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+
+    // Login as admin
+    let login_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "showrunner",
+                        "password": "correct-horse-battery"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_admin.status(), StatusCode::OK);
+    let admin_tok = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(login_admin.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create viewer account
+    let create_viewer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "tablereader",
+                        "password": "reader-pass",
+                        "role": "viewer"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_viewer.status(), StatusCode::OK);
+
+    let login_viewer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "tablereader",
+                        "password": "reader-pass"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let viewer_tok = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(login_viewer.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Viewer can read scripts (200) but cannot overwrite scripts (403)
+    let viewer_read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, format!("Bearer {}", viewer_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_read.status(), StatusCode::OK);
+
+    let viewer_write = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scripts")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", viewer_tok))
+                .body(Body::from(
+                    serde_json::json!({ "id": "hack", "content": "NOPE" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_write.status(), StatusCode::FORBIDDEN);
+
+    // Admin creates a public read-only share link for 'the-glass-horizon'
+    let create_shr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scripts/the-glass-horizon/shares")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({ "label": "Cast Table Read" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_shr.status(), StatusCode::OK);
+    let share_tok = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(create_shr.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Anonymous table-read guest accesses /share/{token} HTML and /api/share/{token}/pdf without credentials!
+    let public_html = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/share/{}", share_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_html.status(), StatusCode::OK);
+
+    let public_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/share/{}/pdf", share_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_pdf.status(), StatusCode::OK);
+    let shared_pdf_bytes = to_bytes(public_pdf.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(shared_pdf_bytes.starts_with(b"%PDF-1.4\n"));
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}

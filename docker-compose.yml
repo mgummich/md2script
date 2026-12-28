@@ -1,0 +1,13 @@
+services:
+  md2script:
+    build: .
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./scripts:/data/scripts
+      - ./plugins:/data/plugins
+    environment:
+      # Optional bearer/query token for private self-hosted deployments:
+      # MD2SCRIPT_AUTH_TOKEN: "change-me"
+      RUST_LOG: info
+    restart: unless-stopped

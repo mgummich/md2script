@@ -1,0 +1,5 @@
+/target
+/scripts/*.local.*
+/scripts/.workspace/
+.DS_Store
+*.pdf

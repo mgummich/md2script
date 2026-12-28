@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>md2script — Open-Source Screenwriting Suite</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-clapper" aria-hidden="true">🎬</span>
+        <span class="brand-name">md2script</span>
+        <span class="brand-badge">OPEN STUDIO</span>
+      </div>
+      <div class="doc-meta">
+        <input
+          id="project-name-input"
+          class="doc-project-input"
+          type="text"
+          value="Feature Films"
+          title="Project / Series folder"
+          aria-label="Project or Series name"
+        />
+        <span class="status-dot">/</span>
+        <input
+          id="script-slug-input"
+          class="doc-title-input"
+          type="text"
+          value="the-glass-horizon"
+          aria-label="Script filename slug"
+          title="Script filename slug"
+        />
+        <span id="save-status" class="save-status">Ready</span>
+        <span id="collab-pill" class="collab-pill" title="Real-time Writers' Room WebSocket status">● 1</span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="view-switcher" role="group" aria-label="Workspace mode">
+        <button class="view-btn active" data-layout="studio">Studio</button>
+        <button class="view-btn" data-layout="split">Write</button>
+        <button class="view-btn" data-layout="overview" title="Bird's-eye page grid &amp; character arc highlighter">Overview</button>
+        <button class="view-btn" data-layout="corkboard">Corkboard</button>
+        <button class="view-btn" data-layout="analytics">Analytics</button>
+        <button class="view-btn" data-layout="lookbook">Lookbook</button>
+        <button class="view-btn" data-layout="preview">Read</button>
+      </div>
+      <button id="btn-toggle-timeline" class="btn btn-subtle" title="Toggle Proportional Pacing &amp; Storyline Timeline">
+        Timeline
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-sprint-pill" class="btn btn-subtle" title="Writing Sprints &amp; Daily Goal Check-ins">
+        ⏱ Sprint
+      </button>
+
+      <button id="btn-cmd-palette" class="btn btn-subtle" title="Quick Lookup &amp; Tools (Cmd/Ctrl+K)">
+        /Tools
+      </button>
+
+      <div class="dropdown-wrap">
+        <button id="btn-plugins-menu" class="btn btn-subtle" title="Installed Plugins">
+          Plugins ▾
+        </button>
+        <div id="plugins-popover" class="popover hidden"></div>
+      </div>
+
+      <div class="dropdown-wrap">
+        <button id="btn-format-settings" class="btn btn-subtle" title="Layout, Mode, Theme &amp; Revisions">
+          Layout ▾
+        </button>
+        <div id="format-popover" class="popover hidden">
+          <div class="popover-title">Format, Theme &amp; Production</div>
+          <label class="popover-row">
+            <span>Studio Theme</span>
+            <div class="inline-btns">
+              <select id="opt-theme">
+                <option value="dark" selected>Cinema Dark</option>
+                <option value="solarized">Solarized Studio</option>
+                <option value="parchment">Warm Parchment</option>
+                <option value="noir">High-Contrast Noir</option>
+              </select>
+              <button id="btn-theme-builder" class="chip-btn" title="Custom Theme Builder">Customize</button>
+            </div>
+          </label>
+          <label class="popover-row">
+            <span>Format (14)</span>
+            <select id="opt-mode">
+              <option value="screenplay" selected>Screenplay (Feature)</option>
+              <option value="tv_drama">1-Hour TV Drama</option>
+              <option value="multicam_sitcom">Multi-Cam TV Sitcom</option>
+              <option value="stageplay">Theatrical Stageplay</option>
+              <option value="stage_musical">Stage Musical</option>
+              <option value="audio_drama">Audio Drama / Podcast</option>
+              <option value="comic">Comic Book</option>
+              <option value="graphic_novel">Graphic Novel (Helvetica)</option>
+              <option value="treatment">Film/Series Treatment</option>
+              <option value="novel">Novel Galley (Times)</option>
+              <option value="manuscript">Literary Manuscript (2×)</option>
+              <option value="pitch_deck">Pitch Deck / One-Sheet</option>
+              <option value="mla_paper">MLA Academic Paper</option>
+              <option value="general_markdown">General Markdown</option>
+            </select>
+          </label>
+          <label class="popover-row">
+            <span>Paper Size</span>
+            <select id="opt-paper">
+              <option value="letter" selected>US Letter (8.5" × 11")</option>
+              <option value="a4">A4 (210 × 297 mm)</option>
+            </select>
+          </label>
+          <label class="popover-row">
+            <span>Revision Color</span>
+            <select id="opt-rev-color">
+              <option value="">White (Standard)</option>
+              <option value="blue">Blue Rev</option>
+              <option value="pink">Pink Rev</option>
+              <option value="yellow">Yellow Rev</option>
+              <option value="green">Green Rev</option>
+              <option value="goldenrod">Goldenrod Rev</option>
+              <option value="buff">Buff Rev</option>
+              <option value="salmon">Salmon Rev</option>
+              <option value="cherry">Cherry Rev</option>
+            </select>
+          </label>
+          <label class="popover-row">
+            <span>PDF Watermark</span>
+            <input id="opt-watermark" class="input-compact" style="width:130px" placeholder="CONFIDENTIAL" />
+          </label>
+          <label class="popover-check"><input type="checkbox" id="opt-title-page" checked /><span>Include Title Page</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-scene-numbers" /><span>Auto-number Scenes (#1#)</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-scene-continued" /><span>CONTINUED: Top/Bottom</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-bold-headings" checked /><span>Bold Scene Headings</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-auto-contd" checked /><span>Auto (MORE) &amp; (CONT'D)</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-colored-pages" /><span>Tint PDF Revision Paper</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-changed-only" /><span>Changed Revision Pages Only</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-lock-pages" /><span>Lock Pages (A-Pages vs Snapshot)</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-justify-prose" checked /><span>Justify Prose / Novel Galley</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-include-sections" /><span>Print # Act Headers</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-include-synopses" /><span>Print = Synopses</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-include-notes" /><span>Show [[Notes]] Inline</span></label>
+          <hr class="popover-hr" />
+          <label class="popover-check"><input type="checkbox" id="opt-autosave" checked /><span>Background Autosave (2s)</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-typewriter" /><span>Typewriter Centered Scroll</span></label>
+          <label class="popover-check"><input type="checkbox" id="opt-focus-mode" /><span>Focus Mode (Dim Inactive)</span></label>
+        </div>
+      </div>
+
+      <button id="btn-revisions" class="btn btn-subtle" title="Git Snapshots, Live Compare (*) &amp; Revisions">
+        Revisions
+      </button>
+
+      <div class="dropdown-wrap">
+        <button id="btn-export-menu" class="btn btn-primary" title="Export PDF, FDX, HTML, RTF, Sides &amp; Bundles">
+          Export ▾
+        </button>
+        <div id="export-popover" class="popover hidden">
+          <div class="popover-title">Export &amp; Production Packets</div>
+          <button class="menu-item-btn" data-exp="pdf">Download Screenplay PDF (Cmd+E)</button>
+          <button class="menu-item-btn" data-exp="pdf-tab">Open Vector PDF in New Tab</button>
+          <button class="menu-item-btn" data-exp="epub">EPUB 3 E-Book (.epub)</button>
+          <button class="menu-item-btn" data-exp="docx">Word Document (.docx)</button>
+          <button class="menu-item-btn" data-exp="fdx">Final Draft XML (.fdx)</button>
+          <button class="menu-item-btn" data-exp="html">Standalone Print HTML (.html)</button>
+          <button class="menu-item-btn" data-exp="rtf">Word Processor RTF (.rtf)</button>
+          <button class="menu-item-btn" data-exp="txt">10-CPI Formatted Manuscript (.txt)</button>
+          <button class="menu-item-btn" data-exp="textbundle">Portable Archive (.textbundle)</button>
+          <button class="menu-item-btn" data-exp="fountain">Raw Fountain Markdown (.fountain)</button>
+          <hr class="popover-hr" />
+          <button class="menu-item-btn" id="menu-open-sides">Actor Sides &amp; Scene Cherry-Pick...</button>
+          <button class="menu-item-btn" id="menu-open-batch">Batch Watermarked Cast ZIP...</button>
+          <button class="menu-item-btn" id="menu-open-share">Share Read-Only Link &amp; Users...</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- DOCKABLE PROPORTIONAL PACING TIMELINE BAR -->
+  <section id="timeline-dock" class="timeline-dock hidden" aria-label="Proportional Pacing Timeline"></section>
+
+  <main id="workspace" class="workspace layout-studio">
+    <!-- LEFT PANE: STRUCTURE, SHELF, REVIEWS, LIBRARY, FOUNTAIN -->
+    <aside class="pane pane-sidebar" id="pane-sidebar">
+      <nav class="sidebar-tabs" role="tablist">
+        <button class="sidebar-tab active" data-tab="outline" role="tab">Structure</button>
+        <button class="sidebar-tab" data-tab="shelf" role="tab">Shelf</button>
+        <button class="sidebar-tab" data-tab="reviews" role="tab">Reviews</button>
+        <button class="sidebar-tab" data-tab="library" role="tab">Library</button>
+        <button class="sidebar-tab" data-tab="guide" role="tab">Guide</button>
+      </nav>
+
+      <!-- TAB 1: STRUCTURE / OUTLINE -->
+      <section class="tab-panel active" id="tab-outline">
+        <div class="sidebar-toolbar">
+          <input type="search" id="outline-filter" class="input-compact" placeholder="Filter acts, scenes, storylines..." />
+          <div class="sidebar-quick-actions">
+            <button class="chip-btn" id="btn-struct-add-act">+ Act</button>
+            <button class="chip-btn" id="btn-struct-add-scene">+ Scene</button>
+            <button class="chip-btn" id="btn-open-names">250k Names</button>
+            <button class="chip-btn" id="btn-open-rename">Rename</button>
+          </div>
+        </div>
+        <div id="outline-tree" class="outline-tree"></div>
+      </section>
+
+      <!-- TAB 2: THE SHELF (Scratchpad, Cut Lines & Todos) -->
+      <section class="tab-panel" id="tab-shelf">
+        <div class="sidebar-toolbar">
+          <div class="modal-filter-row">
+            <select id="shelf-kind" class="zoom-select">
+              <option value="snippet">Snippet</option>
+              <option value="cut">Cut Dialogue</option>
+              <option value="todo">To-Do</option>
+            </select>
+            <input id="shelf-title" class="input-compact" placeholder="Label / todo item..." />
+            <button id="btn-shelf-add" class="chip-btn">+ Add</button>
+          </div>
+          <textarea id="shelf-content" class="input-compact" rows="2" placeholder="Optional scratch dialogue or research snippet..."></textarea>
+        </div>
+        <div id="shelf-list" class="outline-tree"></div>
+      </section>
+
+      <!-- TAB 3: WRITERS' ROOM REVIEW COMMENTS -->
+      <section class="tab-panel" id="tab-reviews">
+        <div class="sidebar-toolbar">
+          <div class="modal-filter-row">
+            <input id="review-author" class="input-compact" style="width:95px" value="Writer" placeholder="Author" />
+            <input id="review-text" class="input-compact" placeholder="Add review note at current line..." />
+            <button id="btn-review-add" class="chip-btn">Post</button>
+          </div>
+        </div>
+        <div id="reviews-list" class="outline-tree"></div>
+      </section>
+
+      <!-- TAB 4: LIBRARY, PROJECTS & UNIVERSAL IMPORT / PDF MELTER -->
+      <section class="tab-panel" id="tab-library">
+        <div class="library-section">
+          <div class="section-header-row">
+            <h3>Projects &amp; Files</h3>
+            <div class="inline-btns">
+              <button id="btn-save" class="chip-btn" title="Save (Cmd/Ctrl+S)">Save</button>
+              <button id="btn-new-script" class="chip-btn">+ New</button>
+              <label class="chip-btn file-label" title="Import .fountain, .md, .fdx, .docx, .fadein, .celtx, .textbundle, or Melt .pdf!">
+                Import / Melt PDF
+                <input type="file" id="file-import-input" accept=".md,.fountain,.txt,.fdx,.docx,.pdf,.fadein,.celtx,.astx,.textbundle,.highland,.zip" hidden />
+              </label>
+            </div>
+          </div>
+          <div id="saved-scripts-list" class="card-list"></div>
+        </div>
+
+        <div class="library-section">
+          <div class="section-header-row">
+            <h3>Starter Templates</h3>
+          </div>
+          <div id="templates-list" class="card-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: STRICT FOUNTAIN 1.1 GUIDE -->
+      <section class="tab-panel" id="tab-guide">
+        <div class="guide-list" id="guide-list"></div>
+      </section>
+    </aside>
+
+    <!-- CENTER PANE: FOUNTAIN MARKDOWN EDITOR -->
+    <section class="pane pane-editor" id="pane-editor">
+      <div class="editor-toolbar">
+        <div class="toolbar-group">
+          <button class="tool-btn" data-snippet="title">Title</button>
+          <button class="tool-btn" data-snippet="act"># Act</button>
+          <button class="tool-btn" data-snippet="synopsis">= Syn</button>
+        </div>
+        <span class="toolbar-sep"></span>
+        <div class="toolbar-group">
+          <button class="tool-btn" data-snippet="int">INT.</button>
+          <button class="tool-btn" data-snippet="ext">EXT.</button>
+          <button class="tool-btn" data-snippet="character">CHAR</button>
+          <button class="tool-btn" data-snippet="paren">(paren)</button>
+          <button class="tool-btn" data-snippet="dual">Dual ^</button>
+          <button class="tool-btn" data-snippet="transition">CUT TO:</button>
+        </div>
+        <span class="toolbar-sep"></span>
+        <div class="toolbar-group">
+          <button class="tool-btn" data-wrap="**"><strong>B</strong></button>
+          <button class="tool-btn" data-wrap="*"><em>I</em></button>
+          <button class="tool-btn" data-wrap="_"><span class="u-txt">U</span></button>
+          <button class="tool-btn" data-snippet="note">[[Note]]</button>
+          <button class="tool-btn" data-snippet="storyline" title="Tag subplot [[storyline: ...]]">[[Plot]]</button>
+          <button class="tool-btn" data-snippet="pagebreak">===</button>
+          <button class="tool-btn" id="btn-undo" title="Undo (Cmd/Ctrl+Z)">↶</button>
+          <button class="tool-btn" id="btn-redo" title="Redo (Cmd/Ctrl+Shift+Z)">↷</button>
+          <button class="tool-btn" id="btn-toggle-find" title="Screenplay-Scoped Find &amp; Replace (Cmd/Ctrl+F)">Find</button>
+          <button class="tool-btn" id="btn-cut-to-shelf" title="Move selected text to The Shelf scratchpad">→ Shelf</button>
+          <button class="tool-btn" id="btn-lookup-word" title="Offline Dictionary, Synonyms &amp; Rhymes">/Lookup</button>
+          <select id="grammar-mode-select" class="zoom-select" title="Highland-style Grammar Parts-of-Speech Highlight">
+            <option value="off" selected>Grammar: Off</option>
+            <option value="all">Grammar: All POS</option>
+            <option value="adverb">Adverbs (-ly)</option>
+            <option value="weak_verb">Weak / Passive Verbs</option>
+            <option value="verb">All Verbs</option>
+            <option value="adjective">Adjectives</option>
+            <option value="noun">Nouns</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="recovery-bar" class="cast-quickbar recovery-bar hidden" aria-label="Crash recovery draft"></div>
+
+      <div id="find-replace-bar" class="find-replace-bar hidden" aria-label="Screenplay-Scoped Find and Replace">
+        <input id="find-input" class="input-compact" placeholder="Find..." style="width:140px" />
+        <input id="replace-input" class="input-compact" placeholder="Replace..." style="width:130px" />
+        <select id="find-scope" class="zoom-select" title="Filter search to specific Fountain screenplay elements">
+          <option value="all" selected>Everywhere</option>
+          <option value="dialogue">Dialogue Only</option>
+          <option value="action">Action Only</option>
+          <option value="slug">Scene Headings</option>
+          <option value="character">Characters</option>
+          <option value="notes">Notes &amp; Synopses</option>
+        </select>
+        <label class="popover-check" style="font-size:11px"><input type="checkbox" id="find-case" /><span>Aa</span></label>
+        <label class="popover-check" style="font-size:11px"><input type="checkbox" id="find-regex" /><span>.*</span></label>
+        <span id="find-count" class="page-pill">0/0</span>
+        <button class="chip-btn" id="btn-find-prev" title="Previous Match">↑</button>
+        <button class="chip-btn" id="btn-find-next" title="Next Match">↓</button>
+        <button class="chip-btn" id="btn-replace-one">Replace</button>
+        <button class="chip-btn" id="btn-replace-all">All</button>
+        <button class="del-script-btn" id="btn-find-close" title="Close Find Bar">✕</button>
+      </div>
+
+      <div id="grammar-bar" class="cast-quickbar hidden" aria-label="Grammar Highlight statistics"></div>
+
+      <div id="cast-quickbar" class="cast-quickbar hidden" aria-label="Quick insert existing character"></div>
+
+      <div class="editor-stage" id="editor-stage">
+        <pre id="editor-backdrop" class="editor-backdrop" aria-hidden="true"></pre>
+        <textarea
+          id="editor-textarea"
+          class="editor-textarea"
+          spellcheck="true"
+          autocapitalize="off"
+          autocomplete="off"
+          placeholder="Write in strict Fountain 1.1... (type INT. or character names for smart autocomplete, or press Cmd/Ctrl+K for /Tools)"
+        ></textarea>
+        <div id="autocomplete-popup" class="autocomplete-popup hidden" role="listbox"></div>
+      </div>
+
+      <footer class="editor-statusbar">
+        <div class="status-left">
+          <span id="cursor-pos">Ln 1, Col 1</span>
+          <span class="status-dot">·</span>
+          <span id="active-scene-label">Title / Opening</span>
+        </div>
+        <div class="status-right">
+          <span id="compare-badge" class="compare-badge hidden"></span>
+          <span id="quick-metrics">1 pg · ~1 min · 0 scenes</span>
+          <span class="status-dot">·</span>
+          <span id="engine-latency">Rust ready</span>
+        </div>
+      </footer>
+    </section>
+
+    <!-- RIGHT PANE: 1:1 WYSIWYG PAGINATED SCREENPLAY PREVIEW -->
+    <section class="pane pane-preview" id="pane-preview">
+      <div class="preview-toolbar">
+        <div class="preview-toolbar-left">
+          <span class="preview-label">Paginated Preview</span>
+          <span id="preview-page-indicator" class="preview-badge">Page 1 of 1</span>
+          <span id="sides-active-pill" class="note-mini-pill hidden">Sides Filter Active</span>
+        </div>
+        <div class="preview-toolbar-right">
+          <button class="zoom-btn" id="zoom-out">−</button>
+          <select id="zoom-select" class="zoom-select">
+            <option value="fit">Fit</option>
+            <option value="0.65">65%</option>
+            <option value="0.8">80%</option>
+            <option value="0.95" selected>95%</option>
+            <option value="1.1">110%</option>
+            <option value="1.25">125%</option>
+          </select>
+          <button class="zoom-btn" id="zoom-in">+</button>
+        </div>
+      </div>
+
+      <div id="preview-scroll" class="preview-scroll">
+        <div id="preview-pages" class="preview-pages"></div>
+      </div>
+    </section>
+
+    <!-- FULL-WORKSPACE VIEW: OVERVIEW PAGE GRID -->
+    <section class="pane pane-fullview hidden" id="pane-overview"></section>
+
+    <!-- FULL-WORKSPACE VIEW: CORKBOARD -->
+    <section class="pane pane-fullview hidden" id="pane-corkboard"></section>
+
+    <!-- FULL-WORKSPACE VIEW: ANALYTICS & AD REPORTS -->
+    <section class="pane pane-fullview hidden" id="pane-analytics"></section>
+
+    <!-- FULL-WORKSPACE VIEW: LOOKBOOK & SERIES BIBLE -->
+    <section class="pane pane-fullview hidden" id="pane-lookbook">
+      <div class="lookbook-wrap">
+        <div class="lookbook-editor-col">
+          <div class="section-header-row">
+            <h3>Series Bible &amp; Visual Lookbook (Markdown)</h3>
+            <label class="chip-btn file-label">
+              + Upload Reference Image
+              <input type="file" id="lookbook-img-input" accept="image/*" hidden />
+            </label>
+          </div>
+          <textarea id="lookbook-textarea" class="lookbook-textarea" placeholder="# Series Bible &amp; Lookbook..."></textarea>
+        </div>
+        <div class="lookbook-preview-col">
+          <div class="section-header-row"><h3>Rendered Pitch / Bible Preview</h3></div>
+          <div id="lookbook-rendered" class="lookbook-rendered"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- UNIVERSAL MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Tool</h3>
+        <button id="modal-close" class="del-script-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
