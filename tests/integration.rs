@@ -467,9 +467,11 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
     );
     let orphan_test_src = novel_paras.join("\n\n");
     let orphan_doc = parse_fountain(&orphan_test_src);
-    let mut novel_opts = md2script::layout::LayoutOptions::default();
-    novel_opts.script_mode = md2script::layout::ScriptMode::Novel;
-    novel_opts.include_title_page = false;
+    let novel_opts = md2script::layout::LayoutOptions {
+        script_mode: md2script::layout::ScriptMode::Novel,
+        include_title_page: false,
+        ..Default::default()
+    };
     let laid_novel = md2script::layout::layout_script(&orphan_doc, novel_opts);
     assert!(laid_novel.pages.len() >= 2);
     let p1_last_text: String = laid_novel.pages[0]
@@ -623,6 +625,96 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
         .await
         .unwrap();
     assert_eq!(ok_pass.status(), StatusCode::OK);
+
+    // 6. Security Regression Checks: Path Traversal & Reflected Share XSS Blocking
+    assert!(md2script::ttf_img::load_workspace_image(Some(&tmp_dir), "/etc/hosts").is_none());
+    assert!(
+        md2script::ttf_img::load_workspace_image(
+            Some(&tmp_dir),
+            "/api/assets/../../Cargo.toml"
+        )
+        .is_none()
+    );
+
+    let traversal_pdf_res = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/pdf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "# Probe\n\n![probe](/api/assets/../../Cargo.toml)\n\n![host](/etc/hosts)\n",
+                        "options": { "script_mode": "novel", "include_title_page": false }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traversal_pdf_res.status(), StatusCode::OK);
+    let traversal_pdf = to_bytes(traversal_pdf_res.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&traversal_pdf).contains("/Subtype /Image"),
+        "Traversal image paths must be rejected"
+    );
+
+    let xss_shr = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scripts/the-glass-horizon/shares")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "label": "Table Read <script>alert(1)</script> \"quote\"",
+                        "passcode": "safe\"onload=\"evil()"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xss_shr.status(), StatusCode::OK);
+    let xss_tok = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(xss_shr.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let xss_html_res = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/share/{}?passcode=safe%22onload%3D%22evil()",
+                    xss_tok
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xss_html_res.status(), StatusCode::OK);
+    let xss_html = String::from_utf8_lossy(
+        &to_bytes(xss_html_res.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .into_owned();
+    assert!(!xss_html.contains("<script>alert(1)</script>"));
+    assert!(!xss_html.contains("\"onload=\"evil()"));
+    assert!(xss_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
@@ -1179,6 +1271,276 @@ async fn deep_engineering_upgrades_end_to_end() {
         .await
         .unwrap();
     assert!(shared_pdf_bytes.starts_with(b"%PDF-1.4\n"));
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+#[tokio::test]
+async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "md2script_sqlite_wal_test_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    let legacy_ws = tmp_dir.join(".workspace");
+    tokio::fs::create_dir_all(&legacy_ws).await.unwrap();
+
+    // 1. Seed legacy JSON stores to verify zero-downtime migration into WAL-mode SQLite
+    let legacy_salt = "legacy-salt-99";
+    let legacy_hash = md2script::workspace::hash_password_sha256("vintage-pass", legacy_salt);
+    tokio::fs::write(
+        legacy_ws.join("_users.json"),
+        serde_json::json!([{
+            "username": "veteran",
+            "salt": legacy_salt,
+            "password_hash": legacy_hash,
+            "role": "admin",
+            "created_at": "2026-01-01T00:00:00Z"
+        }])
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    tokio::fs::write(
+        legacy_ws.join("_sprints.json"),
+        serde_json::json!({
+            "daily_word_goal": 1500,
+            "daily_page_goal": 6,
+            "sessions": [{
+                "id": "sp-legacy-1",
+                "date": "2026-12-28",
+                "script_id": "pilot",
+                "duration_minutes": 25,
+                "words_delta": 620,
+                "total_words": 2400,
+                "created_at": "2026-12-28T10:00:00Z"
+            }]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    tokio::fs::write(
+        legacy_ws.join("pilot.meta.json"),
+        serde_json::json!({
+            "project": "chronos-series",
+            "episode_code": "S01E01",
+            "lookbook_md": "# Chronos Bible\n"
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    // First database access triggers WAL initialization + atomic legacy JSON migration
+    let migrated_sprints = md2script::workspace::load_sprints(&tmp_dir).await;
+    assert_eq!(migrated_sprints.daily_word_goal, 1500);
+    assert_eq!(migrated_sprints.sessions.len(), 1);
+    assert!(!legacy_ws.join("_users.json").exists());
+    assert!(legacy_ws.join("_users.json.migrated").exists());
+    assert!(legacy_ws.join("pilot.meta.json.migrated").exists());
+
+    let migrated_meta = md2script::workspace::load_script_meta(&tmp_dir, "pilot").await;
+    assert_eq!(migrated_meta.project, "chronos-series");
+    assert_eq!(migrated_meta.episode_code.as_deref(), Some("S01E01"));
+
+    // Verify SQLite journal_mode is persistently WAL
+    let journal_mode = md2script::store::with_db(&tmp_dir, |conn| {
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        Ok(mode)
+    })
+    .await
+    .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    // Verify legacy SHA-256 credentials authenticate AND transparently upgrade to Argon2id
+    let verified = md2script::workspace::verify_user_credentials(&tmp_dir, "veteran", "vintage-pass")
+        .await
+        .expect("legacy user should verify");
+    assert_eq!(verified.role, md2script::workspace::UserRole::Admin);
+    let upgraded_users = md2script::workspace::load_users(&tmp_dir).await;
+    assert!(
+        upgraded_users[0].password_hash.starts_with("$argon2id$"),
+        "Legacy SHA-256 hash should upgrade to Argon2id after login"
+    );
+
+    // 2. Append-Only CRDT WAL Journaling & Unflushed Server-Crash Recovery
+    let app = build_router(AppState::new(tmp_dir.clone(), PathBuf::from("web")));
+    let sess = md2script::workspace::create_persisted_session(
+        &tmp_dir,
+        "veteran",
+        md2script::workspace::UserRole::Admin,
+        3600,
+    )
+    .await
+    .unwrap();
+
+    let base_script = "INT. COCKPIT - NIGHT\n\nARIA\nHolding steady.\n";
+    let save_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/scripts/pilot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess.token))
+                .body(Body::from(
+                    serde_json::json!({ "content": base_script }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), StatusCode::OK);
+
+    // Hydrate room and append live CRDT keystrokes WITHOUT flushing `pilot.fountain` on disk
+    let hydrated = md2script::workspace::hydrate_crdt_room(&tmp_dir, "pilot", base_script)
+        .await
+        .unwrap();
+    let mut live_crdt = hydrated.crdt;
+    let ops = live_crdt.local_edit_to_text(
+        "writer-a",
+        "INT. COCKPIT - NIGHT\n\nARIA\nHolding steady. Thrusters at max!\n",
+    );
+    assert!(!ops.is_empty());
+    md2script::workspace::append_crdt_journal_ops(
+        &tmp_dir,
+        "pilot",
+        hydrated.revision + 1,
+        "writer-a",
+        ops,
+        live_crdt.clone(),
+    )
+    .await
+    .unwrap();
+
+    assert!(md2script::workspace::pending_crdt_journal_ops(&tmp_dir, "pilot").await > 0);
+    let raw_disk_before_crash = tokio::fs::read_to_string(tmp_dir.join("pilot.fountain"))
+        .await
+        .unwrap();
+    assert_eq!(raw_disk_before_crash, base_script);
+
+    // Simulate sudden process crash & cold restart (new AppState with empty in-memory rooms)
+    let crashed_restarted_app = build_router(AppState::new(tmp_dir.clone(), PathBuf::from("web")));
+    let get_after_crash = crashed_restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts/pilot")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_after_crash.status(), StatusCode::OK);
+    let recovered_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(get_after_crash.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered_json["content"].as_str(),
+        Some("INT. COCKPIT - NIGHT\n\nARIA\nHolding steady. Thrusters at max!\n")
+    );
+    assert_eq!(
+        md2script::workspace::pending_crdt_journal_ops(&tmp_dir, "pilot").await,
+        0,
+        "Recovery should compact crdt_op_log into crdt_checkpoints"
+    );
+
+    // 3. Three-Way Merge Recovery When BOTH Crash-Journaled Ops AND External Disk Edits Occur
+    let post_recovery_base = "INT. COCKPIT - NIGHT\n\nARIA\nHolding steady. Thrusters at max!\n";
+    let hydrated_2 =
+        md2script::workspace::hydrate_crdt_room(&tmp_dir, "pilot", post_recovery_base)
+            .await
+            .unwrap();
+    let mut crdt_2 = hydrated_2.crdt;
+    let ops_2 = crdt_2.local_edit_to_text(
+        "writer-b",
+        "INT. COCKPIT - NIGHT\n\nARIA\nHolding steady. Orbit achieved!\n",
+    );
+    md2script::workspace::append_crdt_journal_ops(
+        &tmp_dir,
+        "pilot",
+        hydrated_2.revision + 1,
+        "writer-b",
+        ops_2,
+        crdt_2,
+    )
+    .await
+    .unwrap();
+
+    // External editor (e.g., Vim / git pull) modifies the slugline on disk while server is down
+    tokio::fs::write(
+        tmp_dir.join("pilot.fountain"),
+        "INT. COCKPIT - DAWN\n\nARIA\nHolding steady. Thrusters at max!\n",
+    )
+    .await
+    .unwrap();
+
+    let merged_get = build_router(AppState::new(tmp_dir.clone(), PathBuf::from("web")))
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts/pilot")
+                .header(header::AUTHORIZATION, format!("Bearer {}", sess.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged_get.status(), StatusCode::OK);
+    let merged_val: serde_json::Value =
+        serde_json::from_slice(&to_bytes(merged_get.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let merged_content = merged_val["content"].as_str().unwrap();
+    assert!(merged_content.contains("INT. COCKPIT - DAWN"));
+    assert!(merged_content.contains("Orbit achieved!"));
+
+    // 4. Parallel WAL Multi-Task Contention Check (16 concurrent writers/readers)
+    let mut handles = Vec::new();
+    for idx in 0..16usize {
+        let dir = tmp_dir.clone();
+        handles.push(tokio::spawn(async move {
+            let sess = md2script::workspace::create_persisted_session(
+                &dir,
+                "veteran",
+                md2script::workspace::UserRole::Editor,
+                600,
+            )
+            .await
+            .unwrap();
+            let resolved = md2script::workspace::resolve_persisted_session(&dir, &sess.token)
+                .await
+                .expect("concurrently created session must resolve");
+            assert_eq!(resolved.token, sess.token);
+
+            md2script::workspace::record_sprint_session(
+                &dir,
+                None,
+                None,
+                Some(md2script::workspace::SprintEntry {
+                    id: format!("concurrent-sprint-{}", idx),
+                    date: "2026-12-28".to_string(),
+                    script_id: "pilot".to_string(),
+                    duration_minutes: 10,
+                    words_delta: 100,
+                    total_words: 2500 + idx * 100,
+                    created_at: "2026-12-28T12:00:00Z".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let final_sprints = md2script::workspace::load_sprints(&tmp_dir).await;
+    assert_eq!(final_sprints.sessions.len(), 1 + 16);
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }

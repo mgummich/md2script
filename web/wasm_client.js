@@ -13,19 +13,16 @@ export async function preloadWasmEngine() {
 
   loadingPromise = (async () => {
     try {
-      let instance;
+      let instance = null;
       if ("instantiateStreaming" in WebAssembly) {
         try {
           const res = await WebAssembly.instantiateStreaming(window.fetch("/engine.wasm"), {});
           instance = res.instance;
         } catch (_) {
-          const r = await window.fetch("/engine.wasm");
-          if (!r.ok) return null;
-          const bytes = await r.arrayBuffer();
-          const res = await WebAssembly.instantiate(bytes, {});
-          instance = res.instance;
+          // Fall back to ArrayBuffer instantiation when MIME header or streaming fails
         }
-      } else {
+      }
+      if (!instance) {
         const r = await window.fetch("/engine.wasm");
         if (!r.ok) return null;
         const bytes = await r.arrayBuffer();

@@ -5,6 +5,41 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::Command;
+use std::sync::OnceLock;
+
+struct MelterRegexes {
+    tounicode: Regex,
+    bfchar_block: Regex,
+    pair: Regex,
+    bfrange_block: Regex,
+    range: Regex,
+    page: Regex,
+    pages: Regex,
+    contents_single: Regex,
+    contents_arr: Regex,
+    obj_ref: Regex,
+    kids: Regex,
+    font_bind: Regex,
+}
+
+static MELTER_REGEXES: OnceLock<MelterRegexes> = OnceLock::new();
+
+fn regexes() -> &'static MelterRegexes {
+    MELTER_REGEXES.get_or_init(|| MelterRegexes {
+        tounicode: Regex::new(r"/ToUnicode\s+(\d+)\s+\d+\s+R").unwrap(),
+        bfchar_block: Regex::new(r"(?s)beginbfchar(.*?)endbfchar").unwrap(),
+        pair: Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").unwrap(),
+        bfrange_block: Regex::new(r"(?s)beginbfrange(.*?)endbfrange").unwrap(),
+        range: Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").unwrap(),
+        page: Regex::new(r"/Type\s*/Page\b").unwrap(),
+        pages: Regex::new(r"/Type\s*/Pages\b").unwrap(),
+        contents_single: Regex::new(r"/Contents\s+(\d+)\s+\d+\s+R").unwrap(),
+        contents_arr: Regex::new(r"/Contents\s*\[([^\]]+)\]").unwrap(),
+        obj_ref: Regex::new(r"(\d+)\s+\d+\s+R").unwrap(),
+        kids: Regex::new(r"/Kids\s*\[([^\]]+)\]").unwrap(),
+        font_bind: Regex::new(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R").unwrap(),
+    })
+}
 
 #[derive(Debug, Clone)]
 struct PdfTextFrag {
@@ -22,9 +57,8 @@ struct MergedLine {
 
 type FontCMap = HashMap<u16, String>;
 
-/// Highland-style "PDF Melter": extracts positioned text streams from a screenplay PDF
-/// (including `/ToUnicode` CMap glyph-remapped PDFs and external `pdftotext`/`tesseract` OCR fallback)
-/// and reconstructs clean, editable strict Fountain 1.1 text using X-coordinate geometry.
+/// Extract positioned text streams from a screenplay PDF (including `/ToUnicode` CMap
+/// glyph-remapped PDFs and external `pdftotext` fallback) and reconstruct Fountain 1.1 text.
 pub fn melt_pdf_to_fountain(pdf_bytes: &[u8]) -> Result<String> {
     if !pdf_bytes.starts_with(b"%PDF") {
         return Err(anyhow!("File is not a valid PDF document"));
@@ -75,12 +109,12 @@ fn try_external_ocr_fallback(pdf_bytes: &[u8]) -> Option<String> {
         .output()
         .ok();
     let _ = std::fs::remove_file(&tmp);
-    if let Some(res) = out {
-        if res.status.success() {
-            let txt = String::from_utf8_lossy(&res.stdout);
-            if !txt.trim().is_empty() {
-                return Some(import_plain_text(&txt));
-            }
+    if let Some(res) = out
+        && res.status.success()
+    {
+        let txt = String::from_utf8_lossy(&res.stdout);
+        if !txt.trim().is_empty() {
+            return Some(import_plain_text(&txt));
         }
     }
     None
@@ -122,24 +156,22 @@ fn parse_pdf_objects(pdf: &[u8]) -> HashMap<usize, Vec<u8>> {
     map
 }
 
-/// Parse `/ToUnicode` CMap streams (`beginbfchar` & `beginbfrange`) across all PDF font objects!
+/// Parse `/ToUnicode` CMap streams (`beginbfchar` & `beginbfrange`) across all PDF font objects.
 fn build_font_obj_cmaps(objects: &HashMap<usize, Vec<u8>>) -> HashMap<usize, FontCMap> {
-    let tounicode_re = Regex::new(r"/ToUnicode\s+(\d+)\s+\d+\s+R").unwrap();
+    let rx = regexes();
     let mut by_font_obj = HashMap::new();
 
     for (&obj_id, body) in objects {
         let s = String::from_utf8_lossy(body);
-        if let Some(cap) = tounicode_re.captures(&s) {
-            if let Ok(cmap_id) = cap[1].parse::<usize>() {
-                if let Some(cmap_obj) = objects.get(&cmap_id) {
-                    if let Some(decoded) = decode_pdf_stream(cmap_obj) {
-                        let cmap_str = String::from_utf8_lossy(&decoded);
-                        let parsed = parse_tounicode_cmap(&cmap_str);
-                        if !parsed.is_empty() {
-                            by_font_obj.insert(obj_id, parsed);
-                        }
-                    }
-                }
+        if let Some(cap) = rx.tounicode.captures(&s)
+            && let Ok(cmap_id) = cap[1].parse::<usize>()
+            && let Some(cmap_obj) = objects.get(&cmap_id)
+            && let Some(decoded) = decode_pdf_stream(cmap_obj)
+        {
+            let cmap_str = String::from_utf8_lossy(&decoded);
+            let parsed = parse_tounicode_cmap(&cmap_str);
+            if !parsed.is_empty() {
+                by_font_obj.insert(obj_id, parsed);
             }
         }
     }
@@ -147,34 +179,31 @@ fn build_font_obj_cmaps(objects: &HashMap<usize, Vec<u8>>) -> HashMap<usize, Fon
 }
 
 pub fn parse_tounicode_cmap(cmap_str: &str) -> FontCMap {
+    let rx = regexes();
     let mut map = HashMap::new();
-    let bfchar_block_re = Regex::new(r"(?s)beginbfchar(.*?)endbfchar").unwrap();
-    let pair_re = Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").unwrap();
 
-    for block in bfchar_block_re.captures_iter(cmap_str) {
-        for cap in pair_re.captures_iter(&block[1]) {
-            if let Ok(gid) = u16::from_str_radix(&cap[1], 16) {
-                if let Some(u_str) = hex_utf16be_to_string(&cap[2]) {
-                    map.insert(gid, u_str);
-                }
+    for block in rx.bfchar_block.captures_iter(cmap_str) {
+        for cap in rx.pair.captures_iter(&block[1]) {
+            if let Ok(gid) = u16::from_str_radix(&cap[1], 16)
+                && let Some(u_str) = hex_utf16be_to_string(&cap[2])
+            {
+                map.insert(gid, u_str);
             }
         }
     }
 
-    let bfrange_block_re = Regex::new(r"(?s)beginbfrange(.*?)endbfrange").unwrap();
-    let range_re = Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").unwrap();
-    for block in bfrange_block_re.captures_iter(cmap_str) {
-        for cap in range_re.captures_iter(&block[1]) {
+    for block in rx.bfrange_block.captures_iter(cmap_str) {
+        for cap in rx.range.captures_iter(&block[1]) {
             if let (Ok(start_g), Ok(end_g), Ok(dst_start)) = (
                 u16::from_str_radix(&cap[1], 16),
                 u16::from_str_radix(&cap[2], 16),
                 u32::from_str_radix(&cap[3], 16),
-            ) {
-                if end_g >= start_g && (end_g - start_g) <= 2048 {
-                    for offset in 0..=(end_g - start_g) {
-                        if let Some(ch) = char::from_u32(dst_start + offset as u32) {
-                            map.insert(start_g + offset, ch.to_string());
-                        }
+            ) && end_g >= start_g
+                && (end_g - start_g) <= 2048
+            {
+                for offset in 0..=(end_g - start_g) {
+                    if let Some(ch) = char::from_u32(dst_start + offset as u32) {
+                        map.insert(start_g + offset, ch.to_string());
                     }
                 }
             }
@@ -204,13 +233,7 @@ fn collect_page_streams_and_cmaps(
     objects: &HashMap<usize, Vec<u8>>,
 ) -> Vec<(Vec<u8>, HashMap<String, FontCMap>)> {
     let font_obj_cmaps = build_font_obj_cmaps(objects);
-    let page_re = Regex::new(r"/Type\s*/Page\b").unwrap();
-    let pages_re = Regex::new(r"/Type\s*/Pages\b").unwrap();
-    let contents_single_re = Regex::new(r"/Contents\s+(\d+)\s+\d+\s+R").unwrap();
-    let contents_arr_re = Regex::new(r"/Contents\s*\[([^\]]+)\]").unwrap();
-    let ref_re = Regex::new(r"(\d+)\s+\d+\s+R").unwrap();
-    let kids_re = Regex::new(r"/Kids\s*\[([^\]]+)\]").unwrap();
-    let font_bind_re = Regex::new(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R").unwrap();
+    let rx = regexes();
 
     let mut ordered_page_ids: Vec<usize> = Vec::new();
     let mut sorted_ids: Vec<usize> = objects.keys().copied().collect();
@@ -218,12 +241,12 @@ fn collect_page_streams_and_cmaps(
 
     for &id in &sorted_ids {
         let header_str = String::from_utf8_lossy(&objects[&id]);
-        if pages_re.is_match(&header_str) {
-            if let Some(cap) = kids_re.captures(&header_str) {
-                for r in ref_re.captures_iter(&cap[1]) {
-                    if let Ok(kid_id) = r[1].parse::<usize>() {
-                        ordered_page_ids.push(kid_id);
-                    }
+        if rx.pages.is_match(&header_str)
+            && let Some(cap) = rx.kids.captures(&header_str)
+        {
+            for r in rx.obj_ref.captures_iter(&cap[1]) {
+                if let Ok(kid_id) = r[1].parse::<usize>() {
+                    ordered_page_ids.push(kid_id);
                 }
             }
         }
@@ -232,7 +255,7 @@ fn collect_page_streams_and_cmaps(
     if ordered_page_ids.is_empty() {
         for &id in &sorted_ids {
             let s = String::from_utf8_lossy(&objects[&id]);
-            if page_re.is_match(&s) && !pages_re.is_match(&s) {
+            if rx.page.is_match(&s) && !rx.pages.is_match(&s) {
                 ordered_page_ids.push(id);
             }
         }
@@ -244,27 +267,27 @@ fn collect_page_streams_and_cmaps(
             continue;
         };
         let pstr = String::from_utf8_lossy(pbody);
-        if !page_re.is_match(&pstr) || pages_re.is_match(&pstr) {
+        if !rx.page.is_match(&pstr) || rx.pages.is_match(&pstr) {
             continue;
         }
 
         let mut page_font_cmaps: HashMap<String, FontCMap> = HashMap::new();
-        for cap in font_bind_re.captures_iter(&pstr) {
+        for cap in rx.font_bind.captures_iter(&pstr) {
             let tag = cap[1].to_string();
-            if let Ok(fobj_id) = cap[2].parse::<usize>() {
-                if let Some(cm) = font_obj_cmaps.get(&fobj_id) {
-                    page_font_cmaps.insert(tag, cm.clone());
-                }
+            if let Ok(fobj_id) = cap[2].parse::<usize>()
+                && let Some(cm) = font_obj_cmaps.get(&fobj_id)
+            {
+                page_font_cmaps.insert(tag, cm.clone());
             }
         }
 
         let mut content_ids = Vec::new();
-        if let Some(cap) = contents_single_re.captures(&pstr) {
+        if let Some(cap) = rx.contents_single.captures(&pstr) {
             if let Ok(cid) = cap[1].parse::<usize>() {
                 content_ids.push(cid);
             }
-        } else if let Some(cap) = contents_arr_re.captures(&pstr) {
-            for r in ref_re.captures_iter(&cap[1]) {
+        } else if let Some(cap) = rx.contents_arr.captures(&pstr) {
+            for r in rx.obj_ref.captures_iter(&cap[1]) {
                 if let Ok(cid) = r[1].parse::<usize>() {
                     content_ids.push(cid);
                 }
@@ -273,11 +296,11 @@ fn collect_page_streams_and_cmaps(
 
         let mut combined = Vec::new();
         for cid in content_ids {
-            if let Some(cobj) = objects.get(&cid) {
-                if let Some(decoded) = decode_pdf_stream(cobj) {
-                    combined.extend_from_slice(&decoded);
-                    combined.push(b'\n');
-                }
+            if let Some(cobj) = objects.get(&cid)
+                && let Some(decoded) = decode_pdf_stream(cobj)
+            {
+                combined.extend_from_slice(&decoded);
+                combined.push(b'\n');
             }
         }
         if !combined.is_empty() {
@@ -287,10 +310,10 @@ fn collect_page_streams_and_cmaps(
 
     if page_streams.is_empty() {
         for id in sorted_ids {
-            if let Some(decoded) = decode_pdf_stream(&objects[&id]) {
-                if find_subslice(&decoded, b"BT").is_some() {
-                    page_streams.push((decoded, HashMap::new()));
-                }
+            if let Some(decoded) = decode_pdf_stream(&objects[&id])
+                && find_subslice(&decoded, b"BT").is_some()
+            {
+                page_streams.push((decoded, HashMap::new()));
             }
         }
     }
@@ -360,11 +383,11 @@ fn extract_positioned_fragments(
             PdfTok::HexBytes(raw) => {
                 if let Some(cm) = cmap {
                     // Try 2-byte big-endian CIDs first (Identity-H), fallback to 1-byte
-                    if raw.len() % 2 == 0 {
+                    if raw.len().is_multiple_of(2) {
                         let mut out = String::new();
                         let mut all_hit = true;
-                        for pair in raw.chunks_exact(2) {
-                            let gid = u16::from_be_bytes([pair[0], pair[1]]);
+                        for &pair in raw.as_chunks::<2>().0 {
+                            let gid = u16::from_be_bytes(pair);
                             if let Some(u) = cm.get(&gid) {
                                 out.push_str(u);
                             } else {

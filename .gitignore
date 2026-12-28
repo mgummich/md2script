@@ -3,3 +3,6 @@
 /scripts/.workspace/
 .DS_Store
 *.pdf
+*.db
+*.db-wal
+*.db-shm

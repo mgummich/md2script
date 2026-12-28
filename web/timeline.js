@@ -1,22 +1,15 @@
-import { formatEighthsJs, resolveTagColor } from "./corkboard.js";
+import { formatEighthsJs, resolveTagColor, walkOutline } from "./corkboard.js";
+import { escapeHtml as esc } from "./modals.js";
 
 export function renderTimeline(container, laidOut, activeLine, onJump) {
   if (!container) return;
   const scenes = [];
   const acts = [];
 
-  function walk(nodes) {
-    for (const n of nodes || []) {
-      if (n.kind === "section" && n.depth === 1) {
-        acts.push(n);
-      }
-      if (n.kind === "scene" && !n.omitted) {
-        scenes.push(n);
-      }
-      if (n.children?.length) walk(n.children);
-    }
-  }
-  walk(laidOut?.outline || []);
+  walkOutline(laidOut?.outline, (n) => {
+    if (n.kind === "section" && n.depth === 1) acts.push(n);
+    if (n.kind === "scene" && !n.omitted) scenes.push(n);
+  });
 
   if (!scenes.length) {
     container.innerHTML = `<div class="timeline-empty">Add scenes to visualize proportional pacing &amp; storyline tracks.</div>`;
@@ -103,12 +96,4 @@ export function renderTimeline(container, laidOut, activeLine, onJump) {
       onJump(Number(el.dataset.line), Number(el.dataset.page || 0));
     });
   });
-}
-
-function esc(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

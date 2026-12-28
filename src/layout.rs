@@ -355,8 +355,8 @@ pub fn compute_changed_lines(old_src: &str, new_src: &str) -> HashSet<usize> {
     let mut changed = HashSet::new();
 
     if n == 0 {
-        for i in 0..m {
-            if !b[i].is_empty() {
+        for (i, line) in b.iter().enumerate() {
+            if !line.is_empty() {
                 changed.insert(i + 1);
             }
         }
@@ -526,7 +526,7 @@ pub fn layout_script_full(
         pages.push(build_title_page(doc, width_pt, height_pt, family));
     }
 
-    // Front-matter Custom PDF Pages (Highland Pro Custom Pages)
+    // Front-matter custom PDF pages
     let mut front_idx = 0usize;
     for cp in &options.custom_pages {
         if cp.position == "before_script" {
@@ -551,12 +551,13 @@ pub fn layout_script_full(
             let letter = (b'A' + ((sub_idx - 1) % 26) as u8) as char;
             return format!("{}{}", base_num, letter);
         }
-        if let Some(lock_max) = options.locked_pages_threshold {
-            if lock_max > 0 && base_num > lock_max {
-                let extra = base_num - lock_max - 1;
-                let letter = (b'A' + (extra % 26) as u8) as char;
-                return format!("{}{}", lock_max, letter);
-            }
+        if let Some(lock_max) = options.locked_pages_threshold
+            && lock_max > 0
+            && base_num > lock_max
+        {
+            let extra = base_num - lock_max - 1;
+            let letter = (b'A' + (extra % 26) as u8) as char;
+            return format!("{}{}", lock_max, letter);
         }
         base_num.to_string()
     };
@@ -752,18 +753,18 @@ pub fn layout_script_full(
                 break;
             }
         }
-        if let Some(target_pg) = jump_to_locked_page {
-            if target_pg > locked_base_cell.get() || locked_sub_cell.get() > 0 {
-                locked_base_cell.set(target_pg);
-                locked_sub_cell.set(0);
-                if *cur_row > 0 {
-                    body_pages.push(make_body_page(target_pg, 0));
-                    *cur_row = 0;
-                    *pending_blank_rows = 0;
-                } else if let Some(last) = body_pages.last_mut() {
-                    *last = make_body_page(target_pg, 0);
-                    *pending_blank_rows = 0;
-                }
+        if let Some(target_pg) = jump_to_locked_page
+            && (target_pg > locked_base_cell.get() || locked_sub_cell.get() > 0)
+        {
+            locked_base_cell.set(target_pg);
+            locked_sub_cell.set(0);
+            if *cur_row > 0 {
+                body_pages.push(make_body_page(target_pg, 0));
+                *cur_row = 0;
+                *pending_blank_rows = 0;
+            } else if let Some(last) = body_pages.last_mut() {
+                *last = make_body_page(target_pg, 0);
+                *pending_blank_rows = 0;
             }
         }
     };
@@ -951,23 +952,23 @@ pub fn layout_script_full(
 
                 for (idx, wline) in wrapped.into_iter().enumerate() {
                     let y = row_y(cur_row);
-                    if idx == 0 {
-                        if let Some(ref snum) = num_to_print {
-                            body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                                54.0,
-                                y,
-                                "scene_number",
-                                vec![plain_span(snum, options.bold_scene_headings, false, false)],
-                                Some(*line),
-                            ));
-                            body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                                right_margin_x + 14.4,
-                                y,
-                                "scene_number",
-                                vec![plain_span(snum, options.bold_scene_headings, false, false)],
-                                Some(*line),
-                            ));
-                        }
+                    if idx == 0
+                        && let Some(ref snum) = num_to_print
+                    {
+                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
+                            54.0,
+                            y,
+                            "scene_number",
+                            vec![plain_span(snum, options.bold_scene_headings, false, false)],
+                            Some(*line),
+                        ));
+                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
+                            right_margin_x + 14.4,
+                            y,
+                            "scene_number",
+                            vec![plain_span(snum, options.bold_scene_headings, false, false)],
+                            Some(*line),
+                        ));
                     }
                     push_run(
                         &mut body_pages,
@@ -1528,32 +1529,32 @@ pub fn layout_script_full(
             }
         }
 
-        if options.include_notes {
-            if let Some(nlist) = notes_by_line.remove(&el.line()) {
-                for ntxt in nlist {
-                    let wrapped = wrap_spans(
-                        &[plain_span(&format!("[[NOTE: {}]]", ntxt), false, true, false)],
-                        58,
-                        2,
-                    );
-                    for w in wrapped {
-                        if cur_row >= max_rows {
-                            start_next_page(
-                                &mut body_pages,
-                                &mut cur_row,
-                                &mut pending_blank_rows,
-                                true,
-                            );
-                        }
-                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                            115.2,
-                            row_y(cur_row),
-                            "inline_note",
-                            w,
-                            Some(el.line()),
-                        ));
-                        cur_row += 1;
+        if options.include_notes
+            && let Some(nlist) = notes_by_line.remove(&el.line())
+        {
+            for ntxt in nlist {
+                let wrapped = wrap_spans(
+                    &[plain_span(&format!("[[NOTE: {}]]", ntxt), false, true, false)],
+                    58,
+                    2,
+                );
+                for w in wrapped {
+                    if cur_row >= max_rows {
+                        start_next_page(
+                            &mut body_pages,
+                            &mut cur_row,
+                            &mut pending_blank_rows,
+                            true,
+                        );
                     }
+                    body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
+                        115.2,
+                        row_y(cur_row),
+                        "inline_note",
+                        w,
+                        Some(el.line()),
+                    ));
+                    cur_row += 1;
                 }
             }
         }
@@ -1615,8 +1616,8 @@ pub fn layout_script_full(
     }
 }
 
-/// Highland Pro Prose & Publishing Layout Engine (Novel, Treatment, Manuscript, Pitch Deck, MLA, General Markdown)
-/// supporting proportional `Times-Roman` and `Helvetica` AFM typography!
+/// Prose and publishing layout engine (Novel, Treatment, Manuscript, Pitch Deck, MLA, General Markdown)
+/// supporting proportional `Times-Roman` and `Helvetica` AFM typography.
 fn layout_prose_document(
     doc: &Document,
     options: LayoutOptions,
@@ -2528,10 +2529,11 @@ fn compute_allowed_scenes(doc: &Document, options: &LayoutOptions) -> Option<Has
     let mut cur_matches_char = filter_char.is_none();
 
     let flush = |allowed: &mut HashSet<usize>, ln: Option<usize>, ok_num: bool, ok_char: bool| {
-        if let Some(l) = ln {
-            if ok_num && ok_char {
-                allowed.insert(l);
-            }
+        if let Some(l) = ln
+            && ok_num
+            && ok_char
+        {
+            allowed.insert(l);
         }
     };
 
@@ -2558,19 +2560,18 @@ fn compute_allowed_scenes(doc: &Document, options: &LayoutOptions) -> Option<Has
                 cur_matches_char = filter_char.is_none();
             }
             Element::Dialogue(d) => {
-                if let Some(ref fc) = filter_char {
-                    if d.base_name.to_ascii_uppercase() == *fc {
-                        cur_matches_char = true;
-                    }
+                if let Some(ref fc) = filter_char
+                    && d.base_name.to_ascii_uppercase() == *fc
+                {
+                    cur_matches_char = true;
                 }
             }
             Element::DualDialogue { left, right, .. } => {
-                if let Some(ref fc) = filter_char {
-                    if left.base_name.to_ascii_uppercase() == *fc
-                        || right.base_name.to_ascii_uppercase() == *fc
-                    {
-                        cur_matches_char = true;
-                    }
+                if let Some(ref fc) = filter_char
+                    && (left.base_name.to_ascii_uppercase() == *fc
+                        || right.base_name.to_ascii_uppercase() == *fc)
+                {
+                    cur_matches_char = true;
                 }
             }
             _ => {}

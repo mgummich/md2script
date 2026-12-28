@@ -1,4 +1,4 @@
-const CACHE_NAME = "md2script-pwa-v3";
+const CACHE_NAME = "md2script-pwa-v4";
 const CORE_ASSETS = [
   "/",
   "/styles.css",

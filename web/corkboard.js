@@ -1,3 +1,5 @@
+import { escapeHtml as esc } from "./modals.js";
+
 const CARD_COLORS = ["none", "amber", "blue", "emerald", "rose", "violet", "cyan"];
 
 const COLOR_HEX = {
@@ -30,17 +32,16 @@ export function formatEighthsJs(e) {
   return `${p} ${r}/8`;
 }
 
+export function walkOutline(nodes, visitor) {
+  for (const node of nodes || []) {
+    visitor(node);
+    if (node.children?.length) walkOutline(node.children, visitor);
+  }
+}
+
 export function flattenGroupsForCorkboard(outline) {
   const groups = [];
   let looseScenes = [];
-
-  function collectScenesDeep(node, bucket) {
-    if (node.kind === "scene") {
-      bucket.push(node);
-    } else if (node.children?.length) {
-      for (const ch of node.children) collectScenesDeep(ch, bucket);
-    }
-  }
 
   for (const root of outline || []) {
     if (root.kind === "section") {
@@ -49,7 +50,9 @@ export function flattenGroupsForCorkboard(outline) {
         looseScenes = [];
       }
       const scenes = [];
-      collectScenesDeep(root, scenes);
+      walkOutline(root.children, (node) => {
+        if (node.kind === "scene") scenes.push(node);
+      });
       groups.push({
         title: root.title,
         synopsis: (root.synopses || []).join(" "),
@@ -275,12 +278,4 @@ function renderSceneCardHtml(scn) {
       </div>
     </article>
   `;
-}
-
-function esc(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

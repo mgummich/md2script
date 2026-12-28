@@ -1,5 +1,16 @@
+use crate::crdt::{CrdtDoc, CrdtOp};
 use crate::layout::CustomPdfPage;
-use anyhow::{anyhow, Result};
+use crate::store::{
+    HydratedCrdtRoom, db_append_crdt_ops, db_checkpoint_crdt_for_disk, db_delete_script_records,
+    db_delete_share, db_delete_user, db_find_user, db_get_snapshot, db_has_any_users,
+    db_hydrate_crdt_room, db_insert_session, db_insert_share, db_insert_snapshot,
+    db_list_shares_for_script, db_list_snapshots, db_load_all_shares,
+    db_load_script_meta, db_load_script_project_summaries, db_load_sessions, db_load_sprints,
+    db_load_users, db_pending_crdt_op_count, db_record_sprint, db_recover_unflushed_manuscript,
+    db_resolve_session, db_resolve_share, db_revoke_session, db_save_script_meta,
+    db_save_sprints_full, db_upsert_user, with_db,
+};
+use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use chrono::Utc;
@@ -8,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use subtle::ConstantTimeEq;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -193,10 +205,6 @@ pub struct PersistedSession {
     pub expires_unix: u64,
 }
 
-fn meta_dir(scripts_dir: &Path) -> PathBuf {
-    scripts_dir.join(".workspace")
-}
-
 /// Hash a password or share-link passcode using RFC 9106 Argon2id (19 MiB, t=2, p=1).
 pub fn hash_secret_argon2id(secret: &str) -> Result<String> {
     let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
@@ -220,7 +228,8 @@ pub fn verify_secret_argon2id_or_legacy(secret: &str, stored_hash: &str, legacy_
             .verify_password(secret.as_bytes(), &parsed)
             .is_ok()
     } else {
-        hash_password_sha256(secret, legacy_salt) == stored_hash
+        let candidate = hash_password_sha256(secret, legacy_salt);
+        bool::from(candidate.as_bytes().ct_eq(stored_hash.as_bytes()))
     }
 }
 
@@ -238,22 +247,16 @@ pub fn hash_password_sha256(password: &str, salt: &str) -> String {
     hex
 }
 
-pub async fn load_users(scripts_dir: &Path) -> Vec<UserAccount> {
-    let path = meta_dir(scripts_dir).join("_users.json");
-    if let Ok(bytes) = tokio::fs::read(path).await {
-        if let Ok(users) = serde_json::from_slice(&bytes) {
-            return users;
-        }
-    }
-    Vec::new()
+pub async fn has_any_users(scripts_dir: &Path) -> bool {
+    with_db(scripts_dir, |conn| db_has_any_users(conn))
+        .await
+        .unwrap_or(false)
 }
 
-async fn save_users(scripts_dir: &Path, users: &[UserAccount]) -> Result<()> {
-    let dir = meta_dir(scripts_dir);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join("_users.json");
-    tokio::fs::write(path, serde_json::to_vec_pretty(users)?).await?;
-    Ok(())
+pub async fn load_users(scripts_dir: &Path) -> Vec<UserAccount> {
+    with_db(scripts_dir, |conn| db_load_users(conn))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn list_users(scripts_dir: &Path) -> Vec<UserSummary> {
@@ -286,52 +289,18 @@ pub async fn create_or_update_user(
         return Err(anyhow!("Password must be at least 4 characters"));
     }
 
-    let mut users = load_users(scripts_dir).await;
-    let password_hash = hash_secret_argon2id(password)?;
-    let now = Utc::now().to_rfc3339();
-
-    if let Some(existing) = users
-        .iter_mut()
-        .find(|u| u.username.eq_ignore_ascii_case(&clean))
-    {
-        existing.salt = String::new();
-        existing.password_hash = password_hash;
-        existing.role = role;
-        let summary = UserSummary {
-            username: existing.username.clone(),
-            role: existing.role,
-            created_at: existing.created_at.clone(),
-        };
-        save_users(scripts_dir, &users).await?;
-        return Ok(summary);
-    }
-
-    let acc = UserAccount {
-        username: clean.clone(),
-        salt: String::new(),
-        password_hash,
-        role,
-        created_at: now.clone(),
-    };
-    users.push(acc);
-    save_users(scripts_dir, &users).await?;
-    Ok(UserSummary {
-        username: clean,
-        role,
-        created_at: now,
+    let pw = password.to_string();
+    with_db(scripts_dir, move |conn| {
+        let password_hash = hash_secret_argon2id(&pw)?;
+        let now = Utc::now().to_rfc3339();
+        db_upsert_user(conn, &clean, &password_hash, role, &now)
     })
+    .await
 }
 
 pub async fn delete_user(scripts_dir: &Path, username: &str) -> Result<bool> {
-    let mut users = load_users(scripts_dir).await;
-    let before = users.len();
-    users.retain(|u| !u.username.eq_ignore_ascii_case(username.trim()));
-    if users.len() != before {
-        save_users(scripts_dir, &users).await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let uname = username.trim().to_string();
+    with_db(scripts_dir, move |conn| db_delete_user(conn, &uname)).await
 }
 
 pub async fn verify_user_credentials(
@@ -339,37 +308,43 @@ pub async fn verify_user_credentials(
     username: &str,
     password: &str,
 ) -> Option<UserSummary> {
-    let users = load_users(scripts_dir).await;
-    let found = users
-        .into_iter()
-        .find(|u| u.username.eq_ignore_ascii_case(username.trim()))?;
-    if verify_secret_argon2id_or_legacy(password, &found.password_hash, &found.salt) {
-        Some(UserSummary {
-            username: found.username,
-            role: found.role,
-            created_at: found.created_at,
-        })
-    } else {
-        None
-    }
+    let uname = username.trim().to_string();
+    let pw = password.to_string();
+    with_db(scripts_dir, move |conn| {
+        let Some(found) = db_find_user(conn, &uname)? else {
+            return Ok(None);
+        };
+        if verify_secret_argon2id_or_legacy(&pw, &found.password_hash, &found.salt) {
+            // Transparently upgrade legacy SHA-256 hashes to Argon2id on successful sign-in.
+            if !found.password_hash.starts_with("$argon2")
+                && let Ok(upgraded_hash) = hash_secret_argon2id(&pw)
+            {
+                let _ = db_upsert_user(
+                    conn,
+                    &found.username,
+                    &upgraded_hash,
+                    found.role,
+                    &found.created_at,
+                );
+            }
+            Ok(Some(UserSummary {
+                username: found.username,
+                role: found.role,
+                created_at: found.created_at,
+            }))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub async fn load_persisted_sessions(scripts_dir: &Path) -> Vec<PersistedSession> {
-    let path = meta_dir(scripts_dir).join("_sessions.json");
-    if let Ok(bytes) = tokio::fs::read(path).await {
-        if let Ok(list) = serde_json::from_slice::<Vec<PersistedSession>>(&bytes) {
-            return list;
-        }
-    }
-    Vec::new()
-}
-
-async fn save_persisted_sessions(scripts_dir: &Path, sessions: &[PersistedSession]) -> Result<()> {
-    let dir = meta_dir(scripts_dir);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join("_sessions.json");
-    tokio::fs::write(path, serde_json::to_vec_pretty(sessions)?).await?;
-    Ok(())
+    with_db(scripts_dir, |conn| db_load_sessions(conn))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn create_persisted_session(
@@ -379,8 +354,6 @@ pub async fn create_persisted_session(
     ttl_secs: u64,
 ) -> Result<PersistedSession> {
     let now = Utc::now().timestamp().max(0) as u64;
-    let mut sessions = load_persisted_sessions(scripts_dir).await;
-    sessions.retain(|s| s.expires_unix > now);
     let sess = PersistedSession {
         token: format!("sess_{}", Uuid::new_v4().simple()),
         username: username.to_string(),
@@ -388,57 +361,40 @@ pub async fn create_persisted_session(
         created_unix: now,
         expires_unix: now.saturating_add(ttl_secs.max(60)),
     };
-    sessions.push(sess.clone());
-    save_persisted_sessions(scripts_dir, &sessions).await?;
+    let to_save = sess.clone();
+    with_db(scripts_dir, move |conn| db_insert_session(conn, &to_save, now)).await?;
     Ok(sess)
 }
 
 pub async fn resolve_persisted_session(scripts_dir: &Path, token: &str) -> Option<PersistedSession> {
+    let tok = token.trim().to_string();
+    if tok.is_empty() {
+        return None;
+    }
     let now = Utc::now().timestamp().max(0) as u64;
-    let sessions = load_persisted_sessions(scripts_dir).await;
-    sessions
-        .into_iter()
-        .find(|s| s.token == token.trim() && s.expires_unix > now)
+    with_db(scripts_dir, move |conn| db_resolve_session(conn, &tok, now))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub async fn revoke_persisted_session(scripts_dir: &Path, token: &str) -> Result<bool> {
+    let tok = token.trim().to_string();
     let now = Utc::now().timestamp().max(0) as u64;
-    let mut sessions = load_persisted_sessions(scripts_dir).await;
-    let before = sessions.len();
-    sessions.retain(|s| s.token != token.trim() && s.expires_unix > now);
-    if sessions.len() != before {
-        save_persisted_sessions(scripts_dir, &sessions).await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    with_db(scripts_dir, move |conn| db_revoke_session(conn, &tok, now)).await
 }
 
 pub async fn load_share_links(scripts_dir: &Path) -> Vec<ShareLink> {
-    let path = meta_dir(scripts_dir).join("_shares.json");
-    if let Ok(bytes) = tokio::fs::read(path).await {
-        if let Ok(shares) = serde_json::from_slice(&bytes) {
-            return shares;
-        }
-    }
-    Vec::new()
-}
-
-async fn save_share_links(scripts_dir: &Path, links: &[ShareLink]) -> Result<()> {
-    let dir = meta_dir(scripts_dir);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join("_shares.json");
-    tokio::fs::write(path, serde_json::to_vec_pretty(links)?).await?;
-    Ok(())
+    with_db(scripts_dir, |conn| db_load_all_shares(conn))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn list_share_links_for_script(scripts_dir: &Path, script_id: &str) -> Vec<ShareLink> {
-    load_share_links(scripts_dir)
+    let sid = script_id.to_string();
+    with_db(scripts_dir, move |conn| db_list_shares_for_script(conn, &sid))
         .await
-        .into_iter()
-        .filter(|s| s.script_id == script_id)
-        .map(|s| s.redacted())
-        .collect()
+        .unwrap_or_default()
 }
 
 pub async fn create_share_link_with_options(
@@ -449,40 +405,48 @@ pub async fn create_share_link_with_options(
     ttl_hours: Option<u64>,
     passcode: Option<&str>,
 ) -> Result<ShareLink> {
-    let mut links = load_share_links(scripts_dir).await;
-    let token = format!(
-        "{}{}",
-        Uuid::new_v4().simple(),
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
-    let now_unix = Utc::now().timestamp().max(0) as u64;
-    let expires_unix = ttl_hours
-        .filter(|&h| h > 0)
-        .map(|h| now_unix.saturating_add(h.saturating_mul(3600)));
-
-    let clean_pass = passcode.map(|p| p.trim()).filter(|p| !p.is_empty());
-    let passcode_hash = match clean_pass {
-        Some(pw) => Some(hash_secret_argon2id(pw)?),
-        None => None,
+    let sid = script_id.to_string();
+    let clean_label = if label.trim().is_empty() {
+        "Table Read Link".to_string()
+    } else {
+        label.trim().to_string()
     };
+    let author = created_by.to_string();
+    let clean_pass = passcode
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned);
 
-    let link = ShareLink {
-        token,
-        script_id: script_id.to_string(),
-        label: if label.trim().is_empty() {
-            "Table Read Link".to_string()
-        } else {
-            label.trim().to_string()
-        },
-        created_by: created_by.to_string(),
-        created_at: Utc::now().to_rfc3339(),
-        expires_unix,
-        has_passcode: passcode_hash.is_some(),
-        passcode_hash,
-    };
-    links.push(link.clone());
-    save_share_links(scripts_dir, &links).await?;
-    Ok(link.redacted())
+    with_db(scripts_dir, move |conn| {
+        let token = format!(
+            "{}{}",
+            Uuid::new_v4().simple(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        let expires_unix = ttl_hours
+            .filter(|&h| h > 0)
+            .map(|h| now_unix.saturating_add(h.saturating_mul(3600)));
+
+        let passcode_hash = match clean_pass {
+            Some(ref pw) => Some(hash_secret_argon2id(pw)?),
+            None => None,
+        };
+
+        let link = ShareLink {
+            token,
+            script_id: sid,
+            label: clean_label,
+            created_by: author,
+            created_at: Utc::now().to_rfc3339(),
+            expires_unix,
+            has_passcode: passcode_hash.is_some(),
+            passcode_hash,
+        };
+        db_insert_share(conn, &link)?;
+        Ok(link.redacted())
+    })
+    .await
 }
 
 pub async fn create_share_link(
@@ -495,10 +459,14 @@ pub async fn create_share_link(
 }
 
 pub async fn resolve_share_link(scripts_dir: &Path, token: &str) -> Option<ShareLink> {
-    load_share_links(scripts_dir)
+    let tok = token.trim().to_string();
+    if tok.is_empty() {
+        return None;
+    }
+    with_db(scripts_dir, move |conn| db_resolve_share(conn, &tok))
         .await
-        .into_iter()
-        .find(|s| s.token == token.trim())
+        .ok()
+        .flatten()
 }
 
 pub async fn verify_share_link_access(
@@ -506,36 +474,42 @@ pub async fn verify_share_link_access(
     token: &str,
     provided_passcode: Option<&str>,
 ) -> ShareAccessResult {
-    let Some(link) = resolve_share_link(scripts_dir, token).await else {
+    let tok = token.trim().to_string();
+    if tok.is_empty() {
         return ShareAccessResult::NotFound;
-    };
-    let now_unix = Utc::now().timestamp().max(0) as u64;
-    if let Some(exp) = link.expires_unix {
-        if now_unix >= exp {
-            return ShareAccessResult::Expired;
-        }
     }
-    if let Some(ref phash) = link.passcode_hash {
-        let Some(pw) = provided_passcode.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-            return ShareAccessResult::PasscodeRequired;
+    let provided = provided_passcode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    with_db(scripts_dir, move |conn| {
+        let Some(link) = db_resolve_share(conn, &tok)? else {
+            return Ok(ShareAccessResult::NotFound);
         };
-        if !verify_secret_argon2id_or_legacy(pw, phash, "") {
-            return ShareAccessResult::PasscodeRequired;
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        if let Some(exp) = link.expires_unix
+            && now_unix >= exp
+        {
+            return Ok(ShareAccessResult::Expired);
         }
-    }
-    ShareAccessResult::Granted(link.redacted())
+        if let Some(ref phash) = link.passcode_hash {
+            let Some(ref pw) = provided else {
+                return Ok(ShareAccessResult::PasscodeRequired);
+            };
+            if !verify_secret_argon2id_or_legacy(pw, phash, "") {
+                return Ok(ShareAccessResult::PasscodeRequired);
+            }
+        }
+        Ok(ShareAccessResult::Granted(link.redacted()))
+    })
+    .await
+    .unwrap_or(ShareAccessResult::NotFound)
 }
 
 pub async fn delete_share_link(scripts_dir: &Path, token: &str) -> Result<bool> {
-    let mut links = load_share_links(scripts_dir).await;
-    let before = links.len();
-    links.retain(|s| s.token != token.trim());
-    if links.len() != before {
-        save_share_links(scripts_dir, &links).await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let tok = token.trim().to_string();
+    with_db(scripts_dir, move |conn| db_delete_share(conn, &tok)).await
 }
 
 /// Pure-Rust line-level 3-way merge (`diff3` shared-anchor algorithm) for concurrent real-time
@@ -560,12 +534,13 @@ pub fn three_way_merge_lines(base: &str, ours: &str, theirs: &str) -> String {
     let mut last_o: Option<usize> = None;
     let mut last_t: Option<usize> = None;
     for b_idx in 0..b_lines.len() {
-        if let (Some(&o_idx), Some(&t_idx)) = (bo_map.get(&b_idx), bt_map.get(&b_idx)) {
-            if last_o.map_or(true, |lo| o_idx > lo) && last_t.map_or(true, |lt| t_idx > lt) {
-                anchors.push((b_idx, o_idx, t_idx));
-                last_o = Some(o_idx);
-                last_t = Some(t_idx);
-            }
+        if let (Some(&o_idx), Some(&t_idx)) = (bo_map.get(&b_idx), bt_map.get(&b_idx))
+            && last_o.is_none_or(|lo| o_idx > lo)
+            && last_t.is_none_or(|lt| t_idx > lt)
+        {
+            anchors.push((b_idx, o_idx, t_idx));
+            last_o = Some(o_idx);
+            last_t = Some(t_idx);
         }
     }
 
@@ -684,11 +659,11 @@ fn lcs_index_map<'a>(a: &[&'a str], b: &[&'a str]) -> HashMap<usize, usize> {
         }
         let mut last_j = 0usize;
         for (idx_a, &ln) in sa.iter().enumerate() {
-            if let Some(Some(idx_b)) = pos_b.get(ln) {
-                if *idx_b >= last_j {
-                    map.insert(pre + idx_a, pre + *idx_b);
-                    last_j = *idx_b + 1;
-                }
+            if let Some(Some(idx_b)) = pos_b.get(ln)
+                && *idx_b >= last_j
+            {
+                map.insert(pre + idx_a, pre + *idx_b);
+                last_j = *idx_b + 1;
             }
         }
     }
@@ -696,13 +671,10 @@ fn lcs_index_map<'a>(a: &[&'a str], b: &[&'a str]) -> HashMap<usize, usize> {
 }
 
 pub async fn load_script_meta(scripts_dir: &Path, slug: &str) -> ScriptWorkspaceMeta {
-    let path = meta_dir(scripts_dir).join(format!("{}.meta.json", slug));
-    if let Ok(bytes) = tokio::fs::read(path).await {
-        if let Ok(parsed) = serde_json::from_slice(&bytes) {
-            return parsed;
-        }
-    }
-    ScriptWorkspaceMeta::default()
+    let key = slug.to_string();
+    with_db(scripts_dir, move |conn| db_load_script_meta(conn, &key))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn save_script_meta(
@@ -710,33 +682,48 @@ pub async fn save_script_meta(
     slug: &str,
     meta: &ScriptWorkspaceMeta,
 ) -> Result<()> {
-    let dir = meta_dir(scripts_dir);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join(format!("{}.meta.json", slug));
-    let json = serde_json::to_vec_pretty(meta)?;
-    tokio::fs::write(path, json).await?;
-    Ok(())
+    let key = slug.to_string();
+    let cloned = meta.clone();
+    with_db(scripts_dir, move |conn| db_save_script_meta(conn, &key, &cloned)).await
+}
+
+pub async fn load_script_project_summaries(
+    scripts_dir: &Path,
+) -> HashMap<String, (String, Option<String>)> {
+    with_db(scripts_dir, |conn| db_load_script_project_summaries(conn))
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn delete_script_workspace_records(scripts_dir: &Path, slug: &str) -> Result<()> {
+    let key = slug.to_string();
+    with_db(scripts_dir, move |conn| db_delete_script_records(conn, &key)).await
 }
 
 pub async fn load_sprints(scripts_dir: &Path) -> SprintTracker {
-    let path = meta_dir(scripts_dir).join("_sprints.json");
-    if let Ok(bytes) = tokio::fs::read(path).await {
-        if let Ok(parsed) = serde_json::from_slice(&bytes) {
-            return parsed;
-        }
-    }
-    SprintTracker::default()
+    with_db(scripts_dir, |conn| db_load_sprints(conn))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn save_sprints(scripts_dir: &Path, tracker: &SprintTracker) -> Result<()> {
-    let dir = meta_dir(scripts_dir);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join("_sprints.json");
-    tokio::fs::write(path, serde_json::to_vec_pretty(tracker)?).await?;
-    Ok(())
+    let cloned = tracker.clone();
+    with_db(scripts_dir, move |conn| db_save_sprints_full(conn, &cloned)).await
 }
 
-/// Create an immutable revision snapshot AND commit to local Git history inside `scripts_dir`.
+pub async fn record_sprint_session(
+    scripts_dir: &Path,
+    daily_word_goal: Option<usize>,
+    daily_page_goal: Option<usize>,
+    entry: Option<SprintEntry>,
+) -> Result<SprintTracker> {
+    with_db(scripts_dir, move |conn| {
+        db_record_sprint(conn, daily_word_goal, daily_page_goal, entry.as_ref())
+    })
+    .await
+}
+
+/// Create an immutable revision snapshot in WAL-mode SQLite AND commit to local Git history inside `scripts_dir`.
 pub async fn create_snapshot(
     scripts_dir: &Path,
     slug: &str,
@@ -752,7 +739,7 @@ pub async fn create_snapshot(
     let git_commit = try_git_commit(scripts_dir, &format!("[{}] {}", slug, label)).await;
 
     let rec = SnapshotRecord {
-        id: id.clone(),
+        id,
         label: if label.trim().is_empty() {
             "Draft Checkpoint".to_string()
         } else {
@@ -764,36 +751,18 @@ pub async fn create_snapshot(
         content: content.to_string(),
     };
 
-    let snap_dir = meta_dir(scripts_dir).join("snapshots").join(slug);
-    tokio::fs::create_dir_all(&snap_dir).await?;
-    let path = snap_dir.join(format!("{}.json", id));
-    tokio::fs::write(path, serde_json::to_vec_pretty(&rec)?).await?;
+    let key = slug.to_string();
+    let to_save = rec.clone();
+    with_db(scripts_dir, move |conn| db_insert_snapshot(conn, &key, &to_save)).await?;
 
     Ok(rec)
 }
 
 pub async fn list_snapshots(scripts_dir: &Path, slug: &str) -> Vec<SnapshotSummary> {
-    let snap_dir = meta_dir(scripts_dir).join("snapshots").join(slug);
-    let Ok(mut rd) = tokio::fs::read_dir(snap_dir).await else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        if let Ok(bytes) = tokio::fs::read(entry.path()).await {
-            if let Ok(rec) = serde_json::from_slice::<SnapshotRecord>(&bytes) {
-                out.push(SnapshotSummary {
-                    id: rec.id,
-                    label: rec.label,
-                    revision_color: rec.revision_color,
-                    created_at: rec.created_at,
-                    git_commit: rec.git_commit,
-                    size_bytes: rec.content.len(),
-                });
-            }
-        }
-    }
-    out.sort_by(|a, b| b.id.cmp(&a.id));
-    out
+    let key = slug.to_string();
+    with_db(scripts_dir, move |conn| db_list_snapshots(conn, &key))
+        .await
+        .unwrap_or_default()
 }
 
 pub async fn get_snapshot(scripts_dir: &Path, slug: &str, snap_id: &str) -> Option<SnapshotRecord> {
@@ -801,12 +770,75 @@ pub async fn get_snapshot(scripts_dir: &Path, slug: &str, snap_id: &str) -> Opti
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
-    let path = meta_dir(scripts_dir)
-        .join("snapshots")
-        .join(slug)
-        .join(format!("{}.json", safe_id));
-    let bytes = tokio::fs::read(path).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    if safe_id.is_empty() {
+        return None;
+    }
+    let key = slug.to_string();
+    with_db(scripts_dir, move |conn| db_get_snapshot(conn, &key, &safe_id))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn hydrate_crdt_room(
+    scripts_dir: &Path,
+    script_id: &str,
+    disk_content: &str,
+) -> Result<HydratedCrdtRoom> {
+    let sid = script_id.to_string();
+    let disk = disk_content.to_string();
+    with_db(scripts_dir, move |conn| db_hydrate_crdt_room(conn, &sid, &disk)).await
+}
+
+pub async fn append_crdt_journal_ops(
+    scripts_dir: &Path,
+    script_id: &str,
+    revision: u64,
+    sender: &str,
+    ops: Vec<CrdtOp>,
+    current_crdt: CrdtDoc,
+) -> Result<bool> {
+    let sid = script_id.to_string();
+    let snd = sender.to_string();
+    with_db(scripts_dir, move |conn| {
+        db_append_crdt_ops(conn, &sid, revision, &snd, &ops, &current_crdt)
+    })
+    .await
+}
+
+pub async fn checkpoint_crdt_for_disk(
+    scripts_dir: &Path,
+    script_id: &str,
+    revision: u64,
+    disk_content: &str,
+    crdt: CrdtDoc,
+) -> Result<()> {
+    let sid = script_id.to_string();
+    let disk = disk_content.to_string();
+    with_db(scripts_dir, move |conn| {
+        db_checkpoint_crdt_for_disk(conn, &sid, revision, &disk, &crdt)
+    })
+    .await
+}
+
+pub async fn recover_unflushed_manuscript(
+    scripts_dir: &Path,
+    script_id: &str,
+    disk_content: &str,
+) -> Result<Option<String>> {
+    let sid = script_id.to_string();
+    let disk = disk_content.to_string();
+    with_db(scripts_dir, move |conn| {
+        db_recover_unflushed_manuscript(conn, &sid, &disk)
+    })
+    .await
+}
+
+pub async fn pending_crdt_journal_ops(scripts_dir: &Path, script_id: &str) -> usize {
+    let sid = script_id.to_string();
+    with_db(scripts_dir, move |conn| db_pending_crdt_op_count(conn, &sid))
+        .await
+        .unwrap_or(0)
 }
 
 async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {
@@ -876,18 +908,18 @@ pub async fn list_plugins(plugins_dir: &Path) -> Vec<PluginDescriptor> {
     let mut list = Vec::new();
     while let Ok(Some(entry)) = rd.next_entry().await {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("js") {
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                let id = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("plugin")
-                    .to_string();
-                list.push(PluginDescriptor {
-                    id,
-                    filename: fname.to_string(),
-                });
-            }
+        if path.extension().and_then(|e| e.to_str()) == Some("js")
+            && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+        {
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plugin")
+                .to_string();
+            list.push(PluginDescriptor {
+                id,
+                filename: fname.to_string(),
+            });
         }
     }
     list.sort_by(|a, b| a.id.cmp(&b.id));

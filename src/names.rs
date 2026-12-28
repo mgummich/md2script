@@ -499,10 +499,10 @@ pub fn search_character_names(
     let mut step = 0usize;
 
     for (b_idx, bank) in BANKS.iter().enumerate() {
-        if let Some(orig) = want_origin {
-            if !bank.origin.to_ascii_lowercase().contains(&orig.to_ascii_lowercase()) {
-                continue;
-            }
+        if let Some(orig) = want_origin
+            && !bank.origin.to_ascii_lowercase().contains(&orig.to_ascii_lowercase())
+        {
+            continue;
         }
 
         let groups: [(&'static str, &[&str]); 3] = [
@@ -512,10 +512,10 @@ pub fn search_character_names(
         ];
 
         for (g_code, names) in groups {
-            if let Some(ref wg) = want_gender {
-                if wg != g_code {
-                    continue;
-                }
+            if let Some(ref wg) = want_gender
+                && wg != g_code
+            {
+                continue;
             }
             if names.is_empty() || bank.surnames.is_empty() {
                 continue;

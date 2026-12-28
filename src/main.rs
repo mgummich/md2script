@@ -12,7 +12,7 @@ use md2script::layout::{
 };
 use md2script::pdf::render_pdf_with_assets;
 use md2script::server::{build_router, ensure_scripts_dir, sanitize_slug, AppState};
-use md2script::workspace::{ensure_plugins_dir, load_users};
+use md2script::workspace::{ensure_plugins_dir, has_any_users};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -211,7 +211,7 @@ async fn main() -> Result<()> {
             if let Some(tok) = auth_token {
                 state.auth_token = Some(tok);
             }
-            let has_users = !load_users(&scripts_dir).await.is_empty();
+            let has_users = has_any_users(&scripts_dir).await;
             let auth_enabled = state.auth_token.is_some() || has_users;
             let app = build_router(state.with_watcher());
 

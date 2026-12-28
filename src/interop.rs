@@ -1,14 +1,27 @@
 use crate::fountain::{
-    parse_fountain, parse_inline_spans, DialogueBlock, DialoguePart, Document, Element, TextSpan,
+    escape_html_or_xml, parse_fountain, parse_inline_spans, plain_text_from_fountain,
+    DialogueBlock, DialoguePart, Document, Element, TextSpan,
 };
 use crate::layout::{layout_script, LayoutOptions};
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use regex::Regex;
 use std::io::{Cursor, Read, Write};
+use std::sync::OnceLock;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
+
+fn celtx_regexes() -> &'static (Regex, Regex) {
+    static RE: OnceLock<(Regex, Regex)> = OnceLock::new();
+    RE.get_or_init(|| {
+        (
+            Regex::new(r#"(?is)<p[^>]*class=["']([^"']+)["'][^>]*>(.*?)</p>"#).unwrap(),
+            Regex::new(r"(?is)<[^>]+>").unwrap(),
+        )
+    })
+}
 
 /// Detect format by filename extension and convert arbitrary screenplay file bytes into strict Fountain 1.1.
 pub fn import_any_to_fountain(filename: &str, bytes: &[u8]) -> Result<String> {
@@ -382,10 +395,10 @@ pub fn import_fdx(xml: &str) -> Result<String> {
                                     } else {
                                         text
                                     };
-                                    if let Some(ref n) = cur_para_number {
-                                        if !n.is_empty() {
-                                            line.push_str(&format!(" #{}#", n));
-                                        }
+                                    if let Some(ref n) = cur_para_number
+                                        && !n.is_empty()
+                                    {
+                                        line.push_str(&format!(" #{}#", n));
                                     }
                                     body_blocks.push(("Scene Heading".into(), line));
                                 }
@@ -636,8 +649,7 @@ pub fn import_celtx(bytes: &[u8]) -> Result<String> {
         return Err(anyhow!("No script HTML found inside .celtx archive"));
     }
 
-    let p_re = Regex::new(r#"(?is)<p[^>]*class=["']([^"']+)["'][^>]*>(.*?)</p>"#)?;
-    let tag_re = Regex::new(r"(?is)<[^>]+>")?;
+    let (p_re, tag_re) = celtx_regexes();
     let mut body_blocks = Vec::new();
 
     for cap in p_re.captures_iter(&html) {
@@ -762,7 +774,7 @@ pub fn export_html(fountain_src: &str, options: LayoutOptions) -> String {
 </head>
 <body>
 "#,
-        escape_html(&title)
+        escape_html_or_xml(&title)
     );
 
     for page in &laid.pages {
@@ -788,12 +800,12 @@ pub fn export_html(fountain_src: &str, options: LayoutOptions) -> String {
                     cls.push("u");
                 }
                 if cls.is_empty() {
-                    html.push_str(&escape_html(&sp.text));
+                    html.push_str(&escape_html_or_xml(&sp.text));
                 } else {
                     html.push_str(&format!(
                         r#"<span class="{}">{}</span>"#,
                         cls.join(" "),
-                        escape_html(&sp.text)
+                        escape_html_or_xml(&sp.text)
                     ));
                 }
             }
@@ -804,12 +816,6 @@ pub fn export_html(fountain_src: &str, options: LayoutOptions) -> String {
 
     html.push_str("</body></html>\n");
     html
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// Export Rich Text Format (`.rtf`) with standard WGA twip margins and 12pt Courier New.
@@ -1060,12 +1066,12 @@ h1, h2, h3 { font-family: Helvetica, Arial, sans-serif; page-break-after: avoid;
 
     let title = doc
         .title_value("title")
-        .map(|t| plain_from_fountain(&t))
+        .map(|t| plain_text_from_fountain(&t))
         .unwrap_or_else(|| "Untitled".to_string());
     let author = doc
         .title_value("author")
         .or_else(|| doc.title_value("authors"))
-        .map(|a| plain_from_fountain(&a))
+        .map(|a| plain_text_from_fountain(&a))
         .unwrap_or_else(|| "Unknown Author".to_string());
 
     let mut toc_items: Vec<(String, String)> = Vec::new();
@@ -1182,6 +1188,7 @@ h1, h2, h3 { font-family: Helvetica, Arial, sans-serif; page-break-after: avoid;
     zip.write_all(nav_doc.as_bytes())?;
 
     // 6. OEBPS/content.opf
+    let modified_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let opf = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -1190,7 +1197,7 @@ h1, h2, h3 { font-family: Helvetica, Arial, sans-serif; page-break-after: avoid;
     <dc:title>{}</dc:title>
     <dc:creator>{}</dc:creator>
     <dc:language>en</dc:language>
-    <meta property="dcterms:modified">2026-12-28T12:00:00Z</meta>
+    <meta property="dcterms:modified">{}</meta>
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -1203,7 +1210,8 @@ h1, h2, h3 { font-family: Helvetica, Arial, sans-serif; page-break-after: avoid;
 </package>"#,
         uuid::Uuid::new_v4(),
         escape_xml(&title),
-        escape_xml(&author)
+        escape_xml(&author),
+        modified_iso
     );
     zip.start_file("OEBPS/content.opf", deflated)?;
     zip.write_all(opf.as_bytes())?;
@@ -1244,21 +1252,8 @@ fn spans_to_xhtml(spans: &[TextSpan]) -> String {
     out
 }
 
-fn plain_from_fountain(raw: &str) -> String {
-    parse_inline_spans(raw)
-        .into_iter()
-        .map(|s| s.text)
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    escape_html_or_xml(s)
 }
 
 /// Export Microsoft Word OpenXML (`.docx`) with screenplay & prose paragraph styles.
@@ -1317,7 +1312,7 @@ pub fn export_docx(doc: &Document) -> Result<Vec<u8>> {
     );
 
     if let Some(title) = doc.title_value("title") {
-        let pt = plain_from_fountain(&title);
+        let pt = plain_text_from_fountain(&title);
         body.push_str(&docx_para(
             "Heading1",
             Some("center"),

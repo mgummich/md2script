@@ -1,3 +1,5 @@
+import { escapeHtml as esc } from "./modals.js";
+
 const GROUP_COLORS = {
   Female: "#f472b6",
   Male: "#5cc8ff",
@@ -346,12 +348,4 @@ function buildLintsHtml(lints) {
       .join("") +
     `</div>`
   );
-}
-
-function esc(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

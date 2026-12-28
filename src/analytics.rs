@@ -108,7 +108,7 @@ pub fn format_eighths(e: usize) -> String {
     }
 }
 
-/// Compute comprehensive Afterwriting/Highland/Beat/Trelby analytics for a laid-out script.
+/// Compute screenplay pacing, dialogue network, location, and representation analytics.
 pub fn analyze_script(
     doc: &Document,
     laid: &LaidOutScript,
@@ -215,7 +215,7 @@ pub fn analyze_script(
             word_pct: ((words as f32 / total_dial_words as f32) * 1000.0).round() / 10.0,
         })
         .collect();
-    representation.sort_by(|a, b| b.words.cmp(&a.words));
+    representation.sort_by_key(|a| std::cmp::Reverse(a.words));
 
     // 3. Per-Page Action vs. Dialogue Balance & Script Pulse Tempo
     let max_rows = laid.options.paper_size.lines_per_page().max(1);
@@ -509,7 +509,7 @@ pub struct RenderedReport {
     pub bytes: Vec<u8>,
 }
 
-/// Generate Trelby-style Assistant Director & Production Breakdown Reports in PDF, CSV, or JSON.
+/// Generate Assistant Director and production breakdown reports in PDF, CSV, or JSON.
 pub fn generate_breakdown_report(
     kind: ReportKind,
     format: &str,
@@ -602,10 +602,11 @@ pub fn generate_breakdown_report(
             let mut csv = String::from("Line,Character,Speech\n");
             for el in &doc.elements {
                 let mut push_d = |d: &crate::fountain::DialogueBlock| {
-                    if let Some(ref w) = want {
-                        if !w.is_empty() && d.base_name.to_ascii_uppercase() != *w {
-                            return;
-                        }
+                    if let Some(ref w) = want
+                        && !w.is_empty()
+                        && d.base_name.to_ascii_uppercase() != *w
+                    {
+                        return;
                     }
                     let txt: Vec<&str> = d
                         .parts
@@ -718,10 +719,11 @@ pub fn generate_breakdown_report(
                     let mut rows = Vec::new();
                     for el in &doc.elements {
                         let mut push_d = |d: &crate::fountain::DialogueBlock| {
-                            if let Some(ref w) = want {
-                                if !w.is_empty() && d.base_name.to_ascii_uppercase() != *w {
-                                    return;
-                                }
+                            if let Some(ref w) = want
+                                && !w.is_empty()
+                                && d.base_name.to_ascii_uppercase() != *w
+                            {
+                                return;
                             }
                             rows.push(format!("=== {} (Ln {}) ===", d.character, d.line));
                             for p in &d.parts {

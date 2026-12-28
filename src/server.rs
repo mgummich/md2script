@@ -1,7 +1,9 @@
 use crate::analytics::{analyze_script, generate_breakdown_report, ReportKind, ScreenplayAnalytics};
 use crate::crdt::{CrdtDoc, CrdtOp};
 pub use crate::fountain::sanitize_slug;
-use crate::fountain::{parse_fountain, rename_character};
+use crate::fountain::{
+    escape_html_or_xml, parse_fountain, plain_text_from_fountain, rename_character,
+};
 use crate::interop::{
     export_docx, export_epub, export_fdx, export_formatted_txt, export_html, export_rtf,
     export_textbundle, import_any_to_fountain, import_textbundle,
@@ -15,11 +17,13 @@ use crate::names::{search_character_names, NameSearchResponse};
 use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
 use crate::templates::{builtin_templates, ScriptTemplate, FEATURE_FILM_TEMPLATE};
 use crate::workspace::{
-    create_or_update_user, create_persisted_session, create_share_link_with_options,
-    create_snapshot, delete_share_link, delete_user, ensure_plugins_dir, get_snapshot,
-    list_plugins, list_share_links_for_script, list_snapshots, list_users, load_script_meta,
-    load_sprints, load_users, resolve_persisted_session, revoke_persisted_session,
-    save_script_meta, save_sprints, spawn_file_watcher, three_way_merge_lines,
+    append_crdt_journal_ops, checkpoint_crdt_for_disk, create_or_update_user,
+    create_persisted_session, create_share_link_with_options, create_snapshot,
+    delete_script_workspace_records, delete_share_link, delete_user, ensure_plugins_dir,
+    get_snapshot, has_any_users, hydrate_crdt_room, list_plugins, list_share_links_for_script,
+    list_snapshots, list_users, load_script_meta, load_script_project_summaries, load_sprints,
+    record_sprint_session, recover_unflushed_manuscript, resolve_persisted_session,
+    revoke_persisted_session, save_script_meta, spawn_file_watcher, three_way_merge_lines,
     verify_share_link_access, verify_user_credentials, PluginDescriptor, ScriptWorkspaceMeta,
     ShareAccessResult, ShareLink, SnapshotRecord, SnapshotSummary, SprintEntry, SprintTracker,
     UserRole, UserSummary,
@@ -40,6 +44,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
@@ -93,6 +98,7 @@ pub struct AppState {
     pub fs_events_tx: broadcast::Sender<String>,
     pub rooms: Arc<RwLock<HashMap<String, RoomState>>>,
     pub sessions: Arc<RwLock<HashMap<String, AuthSession>>>,
+    pub has_users_cache: Arc<RwLock<Option<bool>>>,
 }
 
 impl AppState {
@@ -108,6 +114,7 @@ impl AppState {
             fs_events_tx,
             rooms: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            has_users_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -115,6 +122,32 @@ impl AppState {
         spawn_file_watcher(self.scripts_dir.clone(), self.fs_events_tx.clone());
         self
     }
+
+    async fn has_users(&self) -> bool {
+        if let Some(cached) = *self.has_users_cache.read().await {
+            return cached;
+        }
+        let exists = has_any_users(&self.scripts_dir).await;
+        *self.has_users_cache.write().await = Some(exists);
+        exists
+    }
+}
+
+fn token_matches_constant_time(candidate: &str, expected: &str) -> bool {
+    bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{:02X}", b);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,10 +395,10 @@ fn extract_request_token(req: &Request) -> Option<String> {
     }
     req.uri().query().and_then(|q| {
         for kv in q.split('&') {
-            if let Some(val) = kv.strip_prefix("token=") {
-                if !val.trim().is_empty() {
-                    return Some(val.trim().to_string());
-                }
+            if let Some(val) = kv.strip_prefix("token=")
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_string());
             }
         }
         None
@@ -373,21 +406,21 @@ fn extract_request_token(req: &Request) -> Option<String> {
 }
 
 async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthSession> {
-    if let Some(ref expected) = state.auth_token {
-        if tok == expected {
-            return Some(AuthSession {
-                username: "studio-admin".to_string(),
-                role: UserRole::Admin,
-                created_unix: 0,
-                expires_unix: u64::MAX,
-            });
-        }
+    if let Some(ref expected) = state.auth_token
+        && token_matches_constant_time(tok, expected)
+    {
+        return Some(AuthSession {
+            username: "studio-admin".to_string(),
+            role: UserRole::Admin,
+            created_unix: 0,
+            expires_unix: u64::MAX,
+        });
     }
     let now_unix = Utc::now().timestamp().max(0) as u64;
-    if let Some(mem) = state.sessions.read().await.get(tok).cloned() {
-        if mem.expires_unix == 0 || mem.expires_unix > now_unix {
-            return Some(mem);
-        }
+    if let Some(mem) = state.sessions.read().await.get(tok).cloned()
+        && (mem.expires_unix == 0 || mem.expires_unix > now_unix)
+    {
+        return Some(mem);
     }
     if let Some(persisted) = resolve_persisted_session(&state.scripts_dir, tok).await {
         let sess = AuthSession {
@@ -424,8 +457,8 @@ async fn optional_auth_middleware(
         return next.run(req).await;
     }
 
-    let users = load_users(&state.scripts_dir).await;
-    let auth_required = state.auth_token.is_some() || !users.is_empty();
+    let has_users = state.has_users().await;
+    let auth_required = state.auth_token.is_some() || has_users;
     let maybe_tok = extract_request_token(&req);
     let resolved_session = match maybe_tok {
         Some(ref t) => resolve_session_from_token(&state, t).await,
@@ -514,13 +547,8 @@ async fn serve_static_asset(
     ([(header::CONTENT_TYPE, mime)], body).into_response()
 }
 
-async fn serve_index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let disk_path = state.web_dir.join("index.html");
-    if let Ok(text) = tokio::fs::read_to_string(disk_path).await {
-        Html(text)
-    } else {
-        Html(EMBEDDED_INDEX_HTML.to_string())
-    }
+async fn serve_index(State(s): State<Arc<AppState>>) -> Response {
+    serve_static_asset(&s.web_dir, "index.html", EMBEDDED_INDEX_HTML, "text/html; charset=utf-8").await
 }
 
 async fn serve_styles(State(s): State<Arc<AppState>>) -> Response {
@@ -586,7 +614,7 @@ async fn serve_plugin_file(
 }
 
 async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let has_users = !load_users(&state.scripts_dir).await.is_empty();
+    let has_users = state.has_users().await;
     Json(serde_json::json!({
         "status": "ok",
         "engine": "md2script-rust",
@@ -601,8 +629,8 @@ async fn api_auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
-    let users = load_users(&state.scripts_dir).await;
-    let auth_required = state.auth_token.is_some() || !users.is_empty();
+    let has_users = state.has_users().await;
+    let auth_required = state.auth_token.is_some() || has_users;
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -616,7 +644,7 @@ async fn api_auth_status(
 
     Json(serde_json::json!({
         "auth_required": auth_required,
-        "has_users": !users.is_empty(),
+        "has_users": has_users,
         "authenticated": !auth_required || session.is_some(),
         "username": session.as_ref().map(|s| s.username.as_str()).unwrap_or(if auth_required { "" } else { "local" }),
         "role": session.as_ref().map(|s| s.role).unwrap_or(UserRole::Admin),
@@ -628,16 +656,15 @@ async fn api_auth_login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // 1. Direct shared studio token login
-    if let Some(ref provided_tok) = req.token.as_ref().filter(|s| !s.trim().is_empty()) {
-        if let Some(ref expected) = state.auth_token {
-            if provided_tok.trim() == expected {
-                return Ok(Json(serde_json::json!({
-                    "token": expected,
-                    "username": "studio-admin",
-                    "role": UserRole::Admin,
-                })));
-            }
-        }
+    if let Some(provided_tok) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(ref expected) = state.auth_token
+        && token_matches_constant_time(provided_tok, expected)
+    {
+        return Ok(Json(serde_json::json!({
+            "token": expected,
+            "username": "studio-admin",
+            "role": UserRole::Admin,
+        })));
     }
 
     // 2. Multi-user account login (username + Argon2id password, persisted with TTL)
@@ -670,15 +697,14 @@ async fn api_auth_login(
                 "expires_unix": persisted.expires_unix,
             })));
         }
-        // Fallback: allow entering MD2SCRIPT_AUTH_TOKEN inside the password box when username is empty/admin
-        if let Some(ref expected) = state.auth_token {
-            if p.trim() == expected {
-                return Ok(Json(serde_json::json!({
-                    "token": expected,
-                    "username": "studio-admin",
-                    "role": UserRole::Admin,
-                })));
-            }
+        if let Some(ref expected) = state.auth_token
+            && token_matches_constant_time(p.trim(), expected)
+        {
+            return Ok(Json(serde_json::json!({
+                "token": expected,
+                "username": "studio-admin",
+                "role": UserRole::Admin,
+            })));
         }
     }
 
@@ -713,11 +739,11 @@ async fn api_upsert_user(
     Extension(session): Extension<AuthSession>,
     Json(req): Json<UpsertUserRequest>,
 ) -> Result<Json<UserSummary>, (StatusCode, String)> {
-    let existing = load_users(&state.scripts_dir).await;
-    if !existing.is_empty() && session.role != UserRole::Admin {
+    let any_users = has_any_users(&state.scripts_dir).await;
+    if any_users && session.role != UserRole::Admin {
         return Err((StatusCode::FORBIDDEN, "Admin role required".into()));
     }
-    let role = if existing.is_empty() {
+    let role = if !any_users {
         // Ensure first created account is always an Admin so user cannot lock themselves out
         UserRole::Admin
     } else {
@@ -726,6 +752,7 @@ async fn api_upsert_user(
     let created = create_or_update_user(&state.scripts_dir, &req.username, &req.password, role)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    *state.has_users_cache.write().await = Some(true);
     Ok(Json(created))
 }
 
@@ -740,6 +767,8 @@ async fn api_delete_user(
     let deleted = delete_user(&state.scripts_dir, &username)
         .await
         .map_err(internal_err)?;
+    let still_has = has_any_users(&state.scripts_dir).await;
+    *state.has_users_cache.write().await = Some(still_has);
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -824,6 +853,19 @@ async fn api_delete_share(
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
+async fn load_verified_shared_script(
+    state: &AppState,
+    token: &str,
+    passcode: Option<&str>,
+) -> Result<(ShareLink, String), (StatusCode, String)> {
+    let share = resolve_verified_share(state, token, passcode).await?;
+    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
+    let content = read_script_with_journal_recovery(state, &share.script_id, &path).await?;
+    Ok((share, content))
+}
+
 async fn api_public_share_json(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
@@ -831,13 +873,7 @@ async fn api_public_share_json(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let pass = extract_share_passcode(&query, &headers);
-    let share = resolve_verified_share(&state, &token, pass).await?;
-    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
-        .await
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(internal_err)?;
+    let (share, content) = load_verified_shared_script(&state, &token, pass).await?;
     let title = infer_script_title(&content, &share.script_id);
     let doc = parse_fountain(&content);
     let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
@@ -862,13 +898,7 @@ async fn api_public_share_pdf(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     let pass = extract_share_passcode(&query, &headers);
-    let share = resolve_verified_share(&state, &token, pass).await?;
-    let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
-        .await
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(internal_err)?;
+    let (share, content) = load_verified_shared_script(&state, &token, pass).await?;
     let doc = parse_fountain(&content);
     let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
     let pdf = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
@@ -911,12 +941,10 @@ async fn serve_public_share_page(
     let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Shared script not found".into()))?;
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(internal_err)?;
+    let content = read_script_with_journal_recovery(&state, &share.script_id, &path).await?;
     let mut rendered = export_html(&content, LayoutOptions::default());
     let pdf_q = match pass {
-        Some(pw) => format!("?passcode={}", pw),
+        Some(pw) => format!("?passcode={}", percent_encode_component(pw)),
         None => String::new(),
     };
     let banner = format!(
@@ -924,8 +952,8 @@ async fn serve_public_share_page(
           <div><strong>🎬 md2script Read-Only Share</strong> · {}</div>
           <a href="/api/share/{}/pdf{}" style="background:#e5a93c;color:#111;padding:6px 12px;border-radius:5px;text-decoration:none;font-weight:600;font-size:13px">Download PDF</a>
         </div>"#,
-        share.label.replace('<', "&lt;"),
-        share.token,
+        escape_html_or_xml(&share.label),
+        escape_html_or_xml(&share.token),
         pdf_q
     );
     rendered = rendered.replacen("<body>", &format!("<body>{}", banner), 1);
@@ -972,23 +1000,26 @@ async fn resolve_baseline_and_changed(
     (None, HashSet::new())
 }
 
-async fn api_parse(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ParseRequest>,
-) -> Json<ParseResponse> {
-    let doc = parse_fountain(&req.content);
+async fn prepare_laid_out_script(
+    state: &AppState,
+    content: &str,
+    mut opts: LayoutOptions,
+    script_id: Option<&str>,
+    compare_against: Option<&str>,
+    compare_snapshot_id: Option<&str>,
+    mut groups: HashMap<String, String>,
+) -> (crate::fountain::Document, LaidOutScript, HashMap<String, String>) {
+    let doc = parse_fountain(content);
     let (baseline_opt, changed_set) = resolve_baseline_and_changed(
-        &state,
-        req.script_id.as_deref(),
-        req.compare_against.as_deref(),
-        req.compare_snapshot_id.as_deref(),
-        &req.content,
+        state,
+        script_id,
+        compare_against,
+        compare_snapshot_id,
+        content,
     )
     .await;
 
-    let mut groups = req.character_groups;
-    let mut opts = req.options;
-    if let Some(ref sid) = req.script_id {
+    if let Some(sid) = script_id {
         let meta = load_script_meta(&state.scripts_dir, &sanitize_slug(sid)).await;
         if groups.is_empty() {
             groups = meta.character_groups;
@@ -999,11 +1030,27 @@ async fn api_parse(
     }
 
     let anchors = match (&baseline_opt, opts.lock_pages) {
-        (Some(old_src), true) => compute_locked_page_anchors(old_src, &req.content, &opts),
+        (Some(old_src), true) => compute_locked_page_anchors(old_src, content, &opts),
         _ => BTreeMap::new(),
     };
-
     let laid = layout_script_full(&doc, opts, &changed_set, &anchors);
+    (doc, laid, groups)
+}
+
+async fn api_parse(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ParseRequest>,
+) -> Json<ParseResponse> {
+    let (doc, laid, groups) = prepare_laid_out_script(
+        &state,
+        &req.content,
+        req.options,
+        req.script_id.as_deref(),
+        req.compare_against.as_deref(),
+        req.compare_snapshot_id.as_deref(),
+        req.character_groups,
+    )
+    .await;
     let analytics = analyze_script(&doc, &laid, &groups);
     let grammar = analyze_grammar(&req.content);
     Json(ParseResponse {
@@ -1069,45 +1116,44 @@ async fn api_rename_character(
     })
 }
 
+fn resolve_export_slug_and_disposition(
+    doc: &crate::fountain::Document,
+    requested_filename: Option<&str>,
+    requested_disposition: Option<&str>,
+) -> (String, &'static str) {
+    let fallback_title = doc.title_value("title");
+    let raw_name = requested_filename
+        .or(fallback_title.as_deref())
+        .unwrap_or("screenplay");
+    let disp = match requested_disposition {
+        Some("inline") => "inline",
+        _ => "attachment",
+    };
+    (sanitize_slug(raw_name), disp)
+}
+
 async fn api_export_pdf(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ExportQuery>,
     Json(req): Json<ExportRequest>,
 ) -> Response {
-    let doc = parse_fountain(&req.content);
-    let (baseline_opt, changed_set) = resolve_baseline_and_changed(
+    let (doc, laid, _) = prepare_laid_out_script(
         &state,
+        &req.content,
+        req.options,
         req.script_id.as_deref(),
         req.compare_against.as_deref(),
         req.compare_snapshot_id.as_deref(),
-        &req.content,
+        HashMap::new(),
     )
     .await;
-    let mut opts = req.options;
-    if opts.custom_pages.is_empty() {
-        if let Some(ref sid) = req.script_id {
-            let meta = load_script_meta(&state.scripts_dir, &sanitize_slug(sid)).await;
-            opts.custom_pages = meta.custom_pages;
-        }
-    }
-    let anchors = match (&baseline_opt, opts.lock_pages) {
-        (Some(old_src), true) => compute_locked_page_anchors(old_src, &req.content, &opts),
-        _ => BTreeMap::new(),
-    };
-    let laid = layout_script_full(&doc, opts, &changed_set, &anchors);
     let pdf_bytes = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
-
-    let raw_name = req
-        .filename
-        .or_else(|| doc.title_value("title"))
-        .unwrap_or_else(|| "screenplay".to_string());
-    let clean_slug = sanitize_slug(&raw_name);
+    let (clean_slug, disp_mode) = resolve_export_slug_and_disposition(
+        &doc,
+        req.filename.as_deref(),
+        query.disposition.as_deref(),
+    );
     let pdf_filename = format!("{}.pdf", clean_slug);
-
-    let disp_mode = match query.disposition.as_deref() {
-        Some("inline") => "inline",
-        _ => "attachment",
-    };
 
     build_download_response("application/pdf", disp_mode, &pdf_filename, pdf_bytes)
 }
@@ -1119,16 +1165,11 @@ async fn api_export_any(
     Json(req): Json<ExportRequest>,
 ) -> Result<Response, (StatusCode, String)> {
     let doc = parse_fountain(&req.content);
-    let raw_name = req
-        .filename
-        .clone()
-        .or_else(|| doc.title_value("title"))
-        .unwrap_or_else(|| "screenplay".to_string());
-    let slug = sanitize_slug(&raw_name);
-    let disp = match query.disposition.as_deref() {
-        Some("inline") => "inline",
-        _ => "attachment",
-    };
+    let (slug, disp) = resolve_export_slug_and_disposition(
+        &doc,
+        req.filename.as_deref(),
+        query.disposition.as_deref(),
+    );
 
     match format.to_ascii_lowercase().as_str() {
         "pdf" => Ok(api_export_pdf(State(state), Query(query), Json(req)).await),
@@ -1248,12 +1289,12 @@ async fn api_report(
         .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("Unknown report '{}'", kind_str)))?;
     let doc = parse_fountain(&req.content);
     let mut groups = req.character_groups;
-    if groups.is_empty() {
-        if let Some(ref sid) = req.script_id {
-            groups = load_script_meta(&state.scripts_dir, &sanitize_slug(sid))
-                .await
-                .character_groups;
-        }
+    if groups.is_empty()
+        && let Some(ref sid) = req.script_id
+    {
+        groups = load_script_meta(&state.scripts_dir, &sanitize_slug(sid))
+            .await
+            .character_groups;
     }
     let laid = layout_script_with_changed_set(&doc, req.options, &HashSet::new());
     let analytics = analyze_script(&doc, &laid, &groups);
@@ -1281,6 +1322,8 @@ async fn api_list_scripts(
     let mut rd = tokio::fs::read_dir(&state.scripts_dir)
         .await
         .map_err(internal_err)?;
+    let project_summaries = load_script_project_summaries(&state.scripts_dir).await;
+    let default_project = ScriptWorkspaceMeta::default().project;
     let mut items = Vec::new();
 
     while let Some(entry) = rd.next_entry().await.map_err(internal_err)? {
@@ -1305,18 +1348,24 @@ async fn api_list_scripts(
             .and_then(|s| s.to_str())
             .unwrap_or("script")
             .to_string();
-        let content = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+        let content = read_script_with_journal_recovery(&state, &id, &path)
+            .await
+            .unwrap_or_default();
+        let size_bytes = content.len() as u64;
         let title = infer_script_title(&content, &id);
-        let ws_meta = load_script_meta(&state.scripts_dir, &id).await;
+        let (project, episode_code) = project_summaries
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| (default_project.clone(), None));
 
         items.push(SavedScriptSummary {
             id,
             filename,
             title,
-            project: ws_meta.project,
-            episode_code: ws_meta.episode_code,
+            project,
+            episode_code,
             updated_unix,
-            size_bytes: meta.len(),
+            size_bytes,
         });
     }
 
@@ -1338,9 +1387,7 @@ async fn api_get_script(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Script '{}' not found", slug)))?;
 
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(internal_err)?;
+    let content = read_script_with_journal_recovery(&state, &slug, &path).await?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1372,7 +1419,7 @@ async fn api_save_script(
         meta.project = proj;
         let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
     }
-    write_script_to_disk(&state.scripts_dir, &slug, &req.content).await
+    write_script_to_disk(&state, &slug, &req.content).await
 }
 
 async fn api_put_script(
@@ -1386,7 +1433,7 @@ async fn api_put_script(
         meta.project = proj;
         let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
     }
-    write_script_to_disk(&state.scripts_dir, &slug, &req.content).await
+    write_script_to_disk(&state, &slug, &req.content).await
 }
 
 async fn api_delete_script(
@@ -1398,6 +1445,8 @@ async fn api_delete_script(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Script '{}' not found", slug)))?;
     tokio::fs::remove_file(path).await.map_err(internal_err)?;
+    state.rooms.write().await.remove(&slug);
+    let _ = delete_script_workspace_records(&state.scripts_dir, &slug).await;
     Ok(Json(serde_json::json!({ "deleted": slug })))
 }
 
@@ -1435,7 +1484,7 @@ async fn api_create_snapshot(
     Json(req): Json<CreateSnapshotRequest>,
 ) -> Result<Json<SnapshotRecord>, (StatusCode, String)> {
     let slug = sanitize_slug(&id);
-    let _ = write_script_to_disk(&state.scripts_dir, &slug, &req.content).await?;
+    let _ = write_script_to_disk(&state, &slug, &req.content).await?;
     let snap = create_snapshot(
         &state.scripts_dir,
         &slug,
@@ -1467,16 +1516,9 @@ async fn api_log_sprint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LogSprintRequest>,
 ) -> Result<Json<SprintTracker>, (StatusCode, String)> {
-    let mut tracker = load_sprints(&state.scripts_dir).await;
-    if let Some(wg) = req.daily_word_goal {
-        tracker.daily_word_goal = wg.max(50);
-    }
-    if let Some(pg) = req.daily_page_goal {
-        tracker.daily_page_goal = pg.max(1);
-    }
-    if req.duration_minutes > 0 || req.words_delta != 0 {
+    let entry = if req.duration_minutes > 0 || req.words_delta != 0 {
         let now = Utc::now();
-        tracker.sessions.push(SprintEntry {
+        Some(SprintEntry {
             id: Uuid::new_v4().to_string(),
             date: now.format("%Y-%m-%d").to_string(),
             script_id: sanitize_slug(&req.script_id),
@@ -1484,11 +1526,18 @@ async fn api_log_sprint(
             words_delta: req.words_delta,
             total_words: req.total_words,
             created_at: now.to_rfc3339(),
-        });
-    }
-    save_sprints(&state.scripts_dir, &tracker)
-        .await
-        .map_err(internal_err)?;
+        })
+    } else {
+        None
+    };
+    let tracker = record_sprint_session(
+        &state.scripts_dir,
+        req.daily_word_goal,
+        req.daily_page_goal,
+        entry,
+    )
+    .await
+    .map_err(internal_err)?;
     Ok(Json(tracker))
 }
 
@@ -1569,36 +1618,70 @@ async fn api_sse_events(
 async fn api_ws_room(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<AuthSession>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
     let room_id = sanitize_slug(&id);
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state, room_id))
+    let can_write = session.role != UserRole::Viewer;
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state, room_id, can_write))
 }
 
-async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: String) {
-    let initial_disk = match resolve_existing_script(&state.scripts_dir, &room_id).await {
-        Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
-        None => String::new(),
-    };
-
-    let (tx, cur_rev, cur_cursors, crdt_snap) = {
-        let mut rooms = state.rooms.write().await;
-        let room = rooms.entry(room_id.clone()).or_insert_with(|| {
-            let (tx, _) = broadcast::channel(128);
-            RoomState {
-                tx,
+async fn handle_ws_client(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    room_id: String,
+    can_write: bool,
+) {
+    // Hydrate from WAL SQLite CRDT checkpoint + op log outside the room write lock when
+    // the room is not yet resident in memory.
+    let pre_hydrated = if state.rooms.read().await.contains_key(&room_id) {
+        None
+    } else {
+        let existing_path = resolve_existing_script(&state.scripts_dir, &room_id).await;
+        let initial_disk = match &existing_path {
+            Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let hydrated = hydrate_crdt_room(&state.scripts_dir, &room_id, &initial_disk)
+            .await
+            .unwrap_or_else(|_| crate::store::HydratedCrdtRoom {
                 revision: 1,
                 content: initial_disk.clone(),
                 crdt: CrdtDoc::from_initial_text(&initial_disk),
-                history: vec![(1, initial_disk)],
+                recovered_from_journal: false,
+            });
+        if hydrated.recovered_from_journal
+            && let Some(ref p) = existing_path
+        {
+            let _ = tokio::fs::write(p, &hydrated.content).await;
+        }
+        Some(hydrated)
+    };
+
+    let (tx, mut rx, cur_rev, cur_cursors, crdt_snap) = {
+        let mut rooms = state.rooms.write().await;
+        let room = rooms.entry(room_id.clone()).or_insert_with(|| {
+            let (tx, _) = broadcast::channel(128);
+            let h = pre_hydrated.unwrap_or_else(|| crate::store::HydratedCrdtRoom {
+                revision: 1,
+                content: String::new(),
+                crdt: CrdtDoc::new(),
+                recovered_from_journal: false,
+            });
+            RoomState {
+                tx,
+                revision: h.revision,
+                content: h.content.clone(),
+                crdt: h.crdt,
+                history: vec![(h.revision, h.content)],
                 cursors: HashMap::new(),
             }
         });
+        let rx = room.tx.subscribe();
         let list: Vec<PeerCursor> = room.cursors.values().cloned().collect();
         let snap = serde_json::to_value(&room.crdt).unwrap_or(serde_json::Value::Null);
-        (room.tx.clone(), room.revision, list, snap)
+        (room.tx.clone(), rx, room.revision, list, snap)
     };
-    let mut rx = tx.subscribe();
 
     let welcome = serde_json::json!({
         "type": "joined",
@@ -1631,6 +1714,15 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                             if let Some(cid) = val.get("sender").and_then(|v| v.as_str()) {
                                 tracked_client_id = Some(cid.to_string());
                             }
+                            if !can_write && matches!(msg_type, "crdt_ops" | "content_sync" | "meta_sync") {
+                                let err_msg = serde_json::json!({
+                                    "type": "error",
+                                    "message": "Forbidden: viewer role has read-only access",
+                                })
+                                .to_string();
+                                let _ = socket.send(Message::Text(err_msg.into())).await;
+                                continue;
+                            }
 
                             match msg_type {
                                 "crdt_ops" => {
@@ -1640,7 +1732,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                                         .unwrap_or_default();
                                     if !ops.is_empty() {
-                                        let payload = {
+                                        let (payload, journal_batch) = {
                                             let mut rooms = state.rooms.write().await;
                                             if let Some(room) = rooms.get_mut(&room_id) {
                                                 room.crdt.apply_ops(&ops);
@@ -1651,17 +1743,29 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                                 if room.history.len() > 36 {
                                                     room.history.remove(0);
                                                 }
-                                                serde_json::json!({
+                                                let msg = serde_json::json!({
                                                     "type": "crdt_ops",
                                                     "sender": sender,
                                                     "revision": room.revision,
                                                     "ops": ops,
                                                 })
-                                                .to_string()
+                                                .to_string();
+                                                (msg, Some((room.revision, room.crdt.clone())))
                                             } else {
-                                                raw_str
+                                                (raw_str, None)
                                             }
                                         };
+                                        if let Some((rev, crdt_snap)) = journal_batch {
+                                            let _ = append_crdt_journal_ops(
+                                                &state.scripts_dir,
+                                                &room_id,
+                                                rev,
+                                                &sender,
+                                                ops,
+                                                crdt_snap,
+                                            )
+                                            .await;
+                                        }
                                         let _ = tx.send(payload);
                                     }
                                 }
@@ -1670,7 +1774,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                     let incoming_content = val.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let base_rev = val.get("base_revision").and_then(|v| v.as_u64());
 
-                                    let broadcast_payload = {
+                                    let (broadcast_payload, journal_batch) = {
                                         let mut rooms = state.rooms.write().await;
                                         if let Some(room) = rooms.get_mut(&room_id) {
                                             let did_merge;
@@ -1691,7 +1795,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                                     incoming_content
                                                 }
                                             };
-                                            let _ = room.crdt.local_edit_to_text(
+                                            let delta_ops = room.crdt.local_edit_to_text(
                                                 if sender.is_empty() { "server" } else { &sender },
                                                 &next_content,
                                             );
@@ -1701,18 +1805,32 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
                                             if room.history.len() > 36 {
                                                 room.history.remove(0);
                                             }
-                                            serde_json::json!({
+                                            let msg = serde_json::json!({
                                                 "type": "content_sync",
                                                 "sender": sender,
                                                 "revision": room.revision,
                                                 "merged": did_merge,
                                                 "content": next_content,
                                             })
-                                            .to_string()
+                                            .to_string();
+                                            (msg, Some((room.revision, delta_ops, room.crdt.clone())))
                                         } else {
-                                            raw_str
+                                            (raw_str, None)
                                         }
                                     };
+                                    if let Some((rev, delta_ops, crdt_snap)) = journal_batch
+                                        && !delta_ops.is_empty()
+                                    {
+                                        let _ = append_crdt_journal_ops(
+                                            &state.scripts_dir,
+                                            &room_id,
+                                            rev,
+                                            &sender,
+                                            delta_ops,
+                                            crdt_snap,
+                                        )
+                                        .await;
+                                    }
                                     let _ = tx.send(broadcast_payload);
                                 }
                                 "cursor_move" => {
@@ -1773,22 +1891,54 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>, room_id: 
         }
     }
 
-    if let Some(cid) = tracked_client_id {
+    // Drop our broadcast subscription before locking `rooms` so `receiver_count()` reflects
+    // the exact count of remaining active peers without race conditions.
+    drop(rx);
+
+    let (remaining_peers, drained_room) = {
         let mut rooms = state.rooms.write().await;
         if let Some(room) = rooms.get_mut(&room_id) {
-            room.cursors.remove(&cid);
-            let list: Vec<&PeerCursor> = room.cursors.values().collect();
-            let _ = tx.send(serde_json::json!({ "type": "cursors", "cursors": list }).to_string());
+            if let Some(ref cid) = tracked_client_id {
+                room.cursors.remove(cid);
+                let list: Vec<&PeerCursor> = room.cursors.values().collect();
+                let _ = room
+                    .tx
+                    .send(serde_json::json!({ "type": "cursors", "cursors": list }).to_string());
+            }
+            let peers = room.tx.receiver_count();
+            if peers == 0 {
+                let evicted = rooms.remove(&room_id);
+                (0, evicted.map(|r| (r.revision, r.content)))
+            } else {
+                (peers, None)
+            }
+        } else {
+            (0, None)
         }
-    }
+    };
 
-    let _ = tx.send(
-        serde_json::json!({
-            "type": "peers",
-            "peers": tx.receiver_count().saturating_sub(1),
-        })
-        .to_string(),
-    );
+    if let Some((final_rev, final_content)) = drained_room {
+        if let Some(existing_path) = resolve_existing_script(&state.scripts_dir, &room_id).await {
+            let _ = tokio::fs::write(&existing_path, &final_content).await;
+        }
+        let compacted_crdt = CrdtDoc::from_initial_text(&final_content);
+        let _ = checkpoint_crdt_for_disk(
+            &state.scripts_dir,
+            &room_id,
+            final_rev,
+            &final_content,
+            compacted_crdt,
+        )
+        .await;
+    } else {
+        let _ = tx.send(
+            serde_json::json!({
+                "type": "peers",
+                "peers": remaining_peers,
+            })
+            .to_string(),
+        );
+    }
 }
 
 fn build_download_response(
@@ -1808,11 +1958,34 @@ fn build_download_response(
     (StatusCode::OK, headers, bytes).into_response()
 }
 
+async fn read_script_with_journal_recovery(
+    state: &AppState,
+    slug: &str,
+    path: &Path,
+) -> Result<String, (StatusCode, String)> {
+    if let Some(room) = state.rooms.read().await.get(slug)
+        && room.tx.receiver_count() > 0
+    {
+        return Ok(room.content.clone());
+    }
+    let disk_content = tokio::fs::read_to_string(path)
+        .await
+        .map_err(internal_err)?;
+    if let Ok(Some(recovered)) =
+        recover_unflushed_manuscript(&state.scripts_dir, slug, &disk_content).await
+    {
+        let _ = tokio::fs::write(path, &recovered).await;
+        return Ok(recovered);
+    }
+    Ok(disk_content)
+}
+
 async fn write_script_to_disk(
-    dir: &Path,
+    state: &AppState,
     slug: &str,
     content: &str,
 ) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    let dir = &state.scripts_dir;
     tokio::fs::create_dir_all(dir).await.map_err(internal_err)?;
     let path = resolve_existing_script(dir, slug)
         .await
@@ -1821,6 +1994,26 @@ async fn write_script_to_disk(
     tokio::fs::write(&path, content)
         .await
         .map_err(internal_err)?;
+
+    let (rev, crdt_snap) = {
+        let mut rooms = state.rooms.write().await;
+        if let Some(room) = rooms.get_mut(slug) {
+            if room.content != content {
+                let _ = room.crdt.local_edit_to_text("http", content);
+                room.revision += 1;
+                room.content = content.to_string();
+                room.history.push((room.revision, content.to_string()));
+                if room.history.len() > 36 {
+                    room.history.remove(0);
+                }
+            }
+            (room.revision, room.crdt.clone())
+        } else {
+            (1, CrdtDoc::from_initial_text(content))
+        }
+    };
+    let _ = checkpoint_crdt_for_disk(dir, slug, rev, content, crdt_snap).await;
+
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1859,12 +2052,9 @@ fn infer_script_title(content: &str, fallback: &str) -> String {
     let doc = parse_fountain(content);
     if let Some(raw_title) = doc.title_value("title") {
         let first_line = raw_title.lines().next().unwrap_or("").trim();
-        let plain: String = crate::fountain::parse_inline_spans(first_line)
-            .into_iter()
-            .map(|s| s.text)
-            .collect();
-        if !plain.trim().is_empty() {
-            return plain.trim().to_string();
+        let plain = plain_text_from_fountain(first_line);
+        if !plain.is_empty() {
+            return plain;
         }
     }
     fallback.replace('-', " ")

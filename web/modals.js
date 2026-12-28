@@ -890,7 +890,7 @@ export function openCommandPalette(actions) {
     { id: "sides", label: "/sides — Actor Sides, Character Highlight & Scene Cherry-Pick", run: actions.openSides },
     { id: "sprint", label: "/sprint — Writing Sprints & Daily Word Goal Check-ins", run: actions.openSprints },
     { id: "corkboard", label: "/corkboard — Switch to Visual Index Card Corkboard", run: () => actions.switchView("corkboard") },
-    { id: "analytics", label: "/analytics — Open Graphs, Matrix & Trelby AD Reports", run: () => actions.switchView("analytics") },
+    { id: "analytics", label: "/analytics — Open Graphs, Matrix & AD Breakdown Reports", run: () => actions.switchView("analytics") },
     { id: "lookbook", label: "/lookbook — Open Series Bible & Image Moodboard", run: () => actions.switchView("lookbook") },
     { id: "melt", label: "/melt — Melt Screenplay PDF or Import FDX / FadeIn / Celtx", run: actions.triggerImport },
     { id: "ollama", label: "/ollama — Ask Local Self-Hosted Ollama (127.0.0.1:11434)", run: actions.askLocalOllama },
@@ -927,7 +927,7 @@ export function openCommandPalette(actions) {
           })
         );
 
-        // Live Highland-style inline word lookup whenever user types a word!
+        // Live inline word lookup whenever user types a word
         const cleanWord = rawQ.replace(/^\//, "").trim();
         if (cleanWord.length >= 2 && /^[a-zA-Z]+$/.test(cleanWord)) {
           let d = null;
@@ -1434,10 +1434,12 @@ function diffWordsPairHtml(oldLine, newLine) {
   return [left, right];
 }
 
-function esc(s) {
+export function escapeHtml(s) {
   return String(s || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
+
+const esc = escapeHtml;

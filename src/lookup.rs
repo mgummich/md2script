@@ -527,7 +527,7 @@ fn dictionary_words() -> &'static [String] {
     })
 }
 
-/// Offline Highland-style `/Lookup`: definitions, vivid screenwriter synonyms, antonyms, and phonetic rhymes.
+/// Offline dictionary, screenwriter action thesaurus, and phonetic rhyme lookup.
 pub fn lookup_word(raw_query: &str) -> LookupResponse {
     let q = raw_query
         .trim()
@@ -697,11 +697,11 @@ pub fn g2p_rhyme_signature(word: &str) -> String {
 
     // Strip silent initial consonant pairs
     for prefix in ["kn", "wr", "gn", "ps"] {
-        if let Some(rest) = w.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                w = format!("{}{}", &prefix[1..], rest);
-                break;
-            }
+        if let Some(rest) = w.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            w = format!("{}{}", &prefix[1..], rest);
+            break;
         }
     }
 
@@ -1068,14 +1068,13 @@ pub fn classify_pos_in_context(
 
     // 2. Verb context: infinitive `to <verb>`, modal/auxiliary `will <verb>`, subject pronoun `she <verb>`,
     //    or adverb immediately preceding a verb (`quietly watch`).
-    if prev == "to"
+    if (prev == "to"
         || MODALS_AND_AUX.contains(&prev)
         || SUBJECT_PRONOUNS.contains(&prev)
-        || prev_pos == Some("adverb")
+        || prev_pos == Some("adverb"))
+        && (NOUN_VERB_HOMOGRAPHS.contains(&lower) || COMMON_VERBS.contains(&lower))
     {
-        if NOUN_VERB_HOMOGRAPHS.contains(&lower) || COMMON_VERBS.contains(&lower) {
-            return "verb";
-        }
+        return "verb";
     }
 
     // 3. Clause-initial imperative verb before determiner/object/preposition ("Watch the broken watch", "Cut to black")
@@ -1161,8 +1160,7 @@ pub fn tag_tokens_in_context(text: &str) -> Vec<(String, &'static str)> {
     out
 }
 
-/// Highland Pro Grammar Highlight analyzer returning context-disambiguated POS distribution
-/// & top overused adverbs/weak verbs.
+/// Analyze context-disambiguated parts-of-speech distribution and top overused adverbs/weak verbs.
 pub fn analyze_grammar(text: &str) -> GrammarReport {
     let mut total_words = 0usize;
     let mut adverb_count = 0usize;

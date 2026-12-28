@@ -1,10 +1,11 @@
-import { renderCorkboard, formatEighthsJs, resolveTagColor } from "./corkboard.js";
+import { renderCorkboard, formatEighthsJs, resolveTagColor, walkOutline } from "./corkboard.js";
 import { renderTimeline } from "./timeline.js";
 import { renderAnalyticsDashboard } from "./analytics.js";
 import { renderOverviewGrid } from "./overview.js";
 import { CrdtClientDoc } from "./crdt_client.js";
 import { preloadWasmEngine, wasmParseOffline, wasmRenderPdfOffline } from "./wasm_client.js";
 import {
+  escapeHtml,
   setApiFetch,
   createPluginRegistry,
   showModal,
@@ -219,13 +220,6 @@ async function apiFetch(url, opts = {}) {
 }
 setApiFetch(apiFetch);
 
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 function getLayoutOptions() {
   const wm = document.getElementById("opt-watermark").value.trim();
   const revColor = document.getElementById("opt-rev-color").value;
@@ -254,9 +248,97 @@ function getLayoutOptions() {
   };
 }
 
+/* UNIFIED FOUNTAIN LINE CLASSIFIER (SHARED BY SYNTAX HIGHLIGHTER & SCOPED FIND/REPLACE) */
+function classifyFountainLines(lines) {
+  const roles = new Array(lines.length);
+  let inBoneyard = false;
+  let inTitle = true;
+  let sawNonBlank = false;
+  let inDialogue = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const prevBlank = i === 0 || lines[i - 1].trim() === "";
+    const nextBlank = i + 1 >= lines.length || lines[i + 1].trim() === "";
+
+    if (!sawNonBlank && trimmed !== "") {
+      sawNonBlank = true;
+      if (!/^[A-Za-z][A-Za-z0-9 _-]{0,30}:/.test(raw) || /^(FADE IN:|.* TO:)$/i.test(trimmed)) {
+        inTitle = false;
+      }
+    } else if (sawNonBlank && inTitle && trimmed === "") {
+      inTitle = false;
+    }
+
+    if (inBoneyard) {
+      const closes = raw.includes("*/");
+      if (closes) inBoneyard = false;
+      roles[i] = closes ? "boneyard_close" : "boneyard";
+      continue;
+    }
+    if (trimmed === "") {
+      inDialogue = false;
+      roles[i] = "blank";
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      if (!raw.includes("*/")) inBoneyard = true;
+      roles[i] = "boneyard";
+      continue;
+    }
+
+    if (inTitle) {
+      roles[i] = "title";
+    } else if (/^\s*={3,}\s*$/.test(raw)) {
+      inDialogue = false;
+      roles[i] = "break";
+    } else if (/^\s*#{1,6}(?!.*#\s*$)/.test(raw)) {
+      inDialogue = false;
+      roles[i] = "section";
+    } else if (/^\s*=(?!=)/.test(raw)) {
+      inDialogue = false;
+      roles[i] = "synopsis";
+    } else if (/^\s*~/.test(raw)) {
+      roles[i] = "lyric";
+    } else if (
+      prevBlank &&
+      (/^\s*\.[A-Za-z0-9]/.test(raw) ||
+        /^\s*(INT\.\/EXT\.|INT\/EXT\.?|I\/E\.?|INT\.|EXT\.|EST\.)(\s|$)/i.test(raw))
+    ) {
+      inDialogue = false;
+      roles[i] = "slug";
+    } else if (/^\s*>/.test(raw) || (prevBlank && nextBlank && /^[A-Z0-9 '".-]+TO:$/.test(trimmed))) {
+      inDialogue = false;
+      roles[i] = "transition";
+    } else if (
+      prevBlank &&
+      !nextBlank &&
+      (/^\s*@/.test(raw) || (/^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/.test(trimmed) && /[A-Z]/.test(trimmed)))
+    ) {
+      inDialogue = true;
+      roles[i] = "character";
+    } else if (inDialogue && /^\s*\(.*\)\s*$/.test(raw)) {
+      roles[i] = "paren";
+    } else if (inDialogue) {
+      roles[i] = "dialogue";
+    } else {
+      roles[i] = "action";
+    }
+
+    // Track unclosed inline `/*` boneyard opened mid-line
+    const openIdx = raw.lastIndexOf("/*");
+    if (openIdx !== -1 && raw.indexOf("*/", openIdx + 2) === -1) {
+      inBoneyard = true;
+    }
+  }
+  return roles;
+}
+
 /* SYNTAX HIGHLIGHTING + FOCUS MODE + REVISION LINE MARKERS */
 function renderSyntaxHighlight(text, activeLine) {
   const lines = text.split("\n");
+  const roles = classifyFountainLines(lines);
   const revSet = new Set(state.laidOut?.changed_lines || []);
   const peersByLine = new Map();
   for (const pc of state.peerCursors || []) {
@@ -266,71 +348,59 @@ function renderSyntaxHighlight(text, activeLine) {
       peersByLine.set(pc.line, arr);
     }
   }
-  let inBoneyard = false;
-  let inTitlePage = true;
-  let sawAnyNonBlank = false;
   const htmlParts = new Array(lines.length);
 
   for (let i = 0; i < lines.length; i++) {
     const ln = i + 1;
     const raw = lines[i];
-    const trimmed = raw.trim();
-    const prevBlank = i === 0 || lines[i - 1].trim() === "";
-    const nextBlank = i + 1 >= lines.length || lines[i + 1].trim() === "";
-
-    if (!sawAnyNonBlank && trimmed !== "") {
-      sawAnyNonBlank = true;
-      if (!/^[A-Za-z][A-Za-z0-9 _-]{0,30}:/.test(raw) || /^(FADE IN:|.* TO:)$/i.test(trimmed)) {
-        inTitlePage = false;
-      }
-    } else if (sawAnyNonBlank && inTitlePage && trimmed === "") {
-      inTitlePage = false;
-    }
-
+    const role = roles[i];
     let inner = "";
-    if (inBoneyard) {
-      const closeIdx = raw.indexOf("*/");
-      if (closeIdx === -1) {
+
+    switch (role) {
+      case "boneyard":
         inner = `<span class="tok-boneyard">${escapeHtml(raw)}</span>`;
-      } else {
-        inBoneyard = false;
+        break;
+      case "boneyard_close": {
+        const closeIdx = raw.indexOf("*/");
         inner = `<span class="tok-boneyard">${escapeHtml(raw.slice(0, closeIdx + 2))}</span>${highlightInline(raw.slice(closeIdx + 2))}`;
+        break;
       }
-    } else if (inTitlePage && trimmed !== "") {
-      const colon = raw.indexOf(":");
-      if (colon > 0 && !raw.startsWith(" ") && !raw.startsWith("\t")) {
-        inner = `<span class="tok-title-key">${escapeHtml(raw.slice(0, colon + 1))}</span>${highlightInline(raw.slice(colon + 1))}`;
-      } else {
+      case "title": {
+        const colon = raw.indexOf(":");
+        if (colon > 0 && !raw.startsWith(" ") && !raw.startsWith("\t")) {
+          inner = `<span class="tok-title-key">${escapeHtml(raw.slice(0, colon + 1))}</span>${highlightInline(raw.slice(colon + 1))}`;
+        } else {
+          inner = highlightInline(raw);
+        }
+        break;
+      }
+      case "break":
+        inner = `<span class="tok-break">${escapeHtml(raw)}</span>`;
+        break;
+      case "section":
+        inner = `<span class="tok-section">${escapeHtml(raw)}</span>`;
+        break;
+      case "synopsis":
+        inner = `<span class="tok-synopsis">${escapeHtml(raw)}</span>`;
+        break;
+      case "lyric":
+        inner = `<span class="tok-lyric">${escapeHtml(raw)}</span>`;
+        break;
+      case "slug":
+        inner = `<span class="tok-slug">${escapeHtml(raw)}</span>`;
+        break;
+      case "transition":
+        inner = `<span class="tok-trans">${escapeHtml(raw)}</span>`;
+        break;
+      case "character":
+        inner = `<span class="tok-char">${escapeHtml(raw)}</span>`;
+        break;
+      case "paren":
+        inner = `<span class="tok-paren">${escapeHtml(raw)}</span>`;
+        break;
+      default:
         inner = highlightInline(raw);
-      }
-    } else if (/^\s*={3,}\s*$/.test(raw)) {
-      inner = `<span class="tok-break">${escapeHtml(raw)}</span>`;
-    } else if (/^\s*#{1,6}(?!.*#\s*$)/.test(raw)) {
-      inner = `<span class="tok-section">${escapeHtml(raw)}</span>`;
-    } else if (/^\s*=(?!=)/.test(raw)) {
-      inner = `<span class="tok-synopsis">${escapeHtml(raw)}</span>`;
-    } else if (/^\s*~/.test(raw)) {
-      inner = `<span class="tok-lyric">${escapeHtml(raw)}</span>`;
-    } else if (
-      prevBlank &&
-      (/^\s*\.[A-Za-z0-9]/.test(raw) ||
-        /^\s*(INT\.\/EXT\.|INT\/EXT\.?|I\/E\.?|INT\.|EXT\.|EST\.)(\s|$)/i.test(raw))
-    ) {
-      inner = `<span class="tok-slug">${escapeHtml(raw)}</span>`;
-    } else if (/^\s*>/.test(raw) || (prevBlank && nextBlank && /^[A-Z0-9 '".-]+TO:$/.test(trimmed))) {
-      inner = `<span class="tok-trans">${escapeHtml(raw)}</span>`;
-    } else if (
-      prevBlank &&
-      !nextBlank &&
-      (/^\s*@/.test(raw) || (/^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/.test(trimmed) && /[A-Z]/.test(trimmed)))
-    ) {
-      inner = `<span class="tok-char">${escapeHtml(raw)}</span>`;
-    } else if (/^\s*\(.*\)\s*$/.test(raw) && !prevBlank) {
-      inner = `<span class="tok-paren">${escapeHtml(raw)}</span>`;
-    } else {
-      inner = highlightInline(raw, (opened) => {
-        inBoneyard = opened;
-      });
+        break;
     }
 
     let cls = "hl-line";
@@ -356,7 +426,7 @@ function renderSyntaxHighlight(text, activeLine) {
   els.backdrop.innerHTML = htmlParts.join("\n") + (text.endsWith("\n") ? " " : "");
 }
 
-function highlightInline(raw, onUnclosedBoneyard) {
+function highlightInline(raw) {
   if (!raw) return "";
   let out = "";
   let i = 0;
@@ -365,7 +435,6 @@ function highlightInline(raw, onUnclosedBoneyard) {
       const end = raw.indexOf("*/", i + 2);
       if (end === -1) {
         out += `<span class="tok-boneyard">${escapeHtml(raw.slice(i))}</span>`;
-        if (onUnclosedBoneyard) onUnclosedBoneyard(true);
         return out;
       }
       out += `<span class="tok-boneyard">${escapeHtml(raw.slice(i, end + 2))}</span>`;
@@ -1147,7 +1216,7 @@ function renderLookbookPreview() {
   els.lookbookRendered.innerHTML = `<p>${html}</p>`;
 }
 
-/* THE SHELF (Highland Pro Scratchpad, Cut Lines & Todos) */
+/* THE SHELF (Scratchpad, Cut Lines & Todos) */
 function renderShelf() {
   const items = state.meta.shelf || [];
   if (!items.length) {
@@ -1199,15 +1268,11 @@ function renderShelf() {
 /* WRITERS' ROOM REVIEW THREADS + INLINE [[review: ...]] */
 function renderReviewsPanel() {
   const inlineReviews = [];
-  function walk(nodes) {
-    for (const n of nodes || []) {
-      for (const r of n.reviews || []) {
-        inlineReviews.push({ line: n.line, scene: n.title, text: r });
-      }
-      if (n.children?.length) walk(n.children);
+  walkOutline(state.laidOut?.outline, (n) => {
+    for (const r of n.reviews || []) {
+      inlineReviews.push({ line: n.line, scene: n.title, text: r });
     }
-  }
-  walk(state.laidOut?.outline || []);
+  });
 
   const threads = state.meta.review_threads || [];
   if (!inlineReviews.length && !threads.length) {
@@ -1371,13 +1436,9 @@ function updateCursorStatus() {
 function updateActiveSceneIndicator() {
   if (!state.laidOut) return;
   let found = null;
-  function walk(nodes) {
-    for (const n of nodes || []) {
-      if (state.activeLine >= n.line && state.activeLine <= n.end_line) found = n;
-      if (n.children?.length) walk(n.children);
-    }
-  }
-  walk(state.laidOut.outline);
+  walkOutline(state.laidOut.outline, (n) => {
+    if (state.activeLine >= n.line && state.activeLine <= n.end_line) found = n;
+  });
   els.activeSceneLabel.textContent = found ? found.title : "Title / Opening";
 }
 
@@ -1469,71 +1530,6 @@ function checkCrashRecoveryDraft(scriptId, diskContent) {
 }
 
 /* SCREENPLAY-SCOPED FIND & REPLACE */
-function classifyFountainLinesJs(text) {
-  const lines = text.split("\n");
-  const roles = new Array(lines.length).fill("action");
-  let inBoneyard = false;
-  let inTitle = true;
-  let sawNonBlank = false;
-  let inDialogue = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const trimmed = raw.trim();
-    const prevBlank = i === 0 || lines[i - 1].trim() === "";
-    const nextBlank = i + 1 >= lines.length || lines[i + 1].trim() === "";
-
-    if (trimmed === "") {
-      inDialogue = false;
-      if (sawNonBlank) inTitle = false;
-      roles[i] = "blank";
-      continue;
-    }
-    if (!sawNonBlank) {
-      sawNonBlank = true;
-      if (!/^[A-Za-z][A-Za-z0-9 _-]{0,30}:/.test(raw) || /^(FADE IN:|.* TO:)$/i.test(trimmed)) {
-        inTitle = false;
-      }
-    }
-    if (inBoneyard) {
-      roles[i] = "boneyard";
-      if (raw.includes("*/")) inBoneyard = false;
-      continue;
-    }
-    if (trimmed.startsWith("/*")) {
-      roles[i] = "boneyard";
-      if (!raw.includes("*/")) inBoneyard = true;
-      continue;
-    }
-    if (inTitle) {
-      roles[i] = "title";
-    } else if (/^\s*#{1,6}(?!.*#\s*$)/.test(raw)) {
-      roles[i] = "section";
-    } else if (/^\s*=(?!=)/.test(raw)) {
-      roles[i] = "synopsis";
-    } else if (
-      prevBlank &&
-      (/^\s*\.[A-Za-z0-9]/.test(raw) || /^\s*(INT\.\/EXT\.|INT\/EXT\.?|I\/E\.?|INT\.|EXT\.|EST\.)(\s|$)/i.test(raw))
-    ) {
-      roles[i] = "slug";
-    } else if (/^\s*>/.test(raw) || (prevBlank && nextBlank && /^[A-Z0-9 '".-]+TO:$/.test(trimmed))) {
-      roles[i] = "transition";
-    } else if (
-      prevBlank &&
-      !nextBlank &&
-      (/^\s*@/.test(raw) || (/^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/.test(trimmed) && /[A-Z]/.test(trimmed)))
-    ) {
-      roles[i] = "character";
-      inDialogue = true;
-    } else if (inDialogue) {
-      roles[i] = /^\s*\(.*\)\s*$/.test(raw) ? "paren" : "dialogue";
-    } else {
-      roles[i] = "action";
-    }
-  }
-  return roles;
-}
-
 function recomputeFindMatches(jumpToNearest = false) {
   const query = els.findInput.value;
   if (!query) {
@@ -1558,7 +1554,7 @@ function recomputeFindMatches(jumpToNearest = false) {
   }
 
   const lines = text.split("\n");
-  const roles = classifyFountainLinesJs(text);
+  const roles = classifyFountainLines(lines);
   const matches = [];
   let lineOffset = 0;
 

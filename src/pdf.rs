@@ -71,18 +71,17 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         for pg in &script.pages {
             for r in &pg.runs {
                 for sp in &r.spans {
-                    if !is_all_winansi(&sp.text) {
-                        if let Some(ttf) =
+                    if !is_all_winansi(&sp.text)
+                        && let Some(ttf) =
                             TrueTypeFont::load_for_style(pg.font_family, sp.bold, sp.italic)
-                        {
-                            let slot = style_slot_index(pg.font_family, sp.bold, sp.italic);
-                            let entry = unicode_by_slot
-                                .entry(slot)
-                                .or_insert_with(|| (ttf, BTreeMap::new()));
-                            for ch in sp.text.chars() {
-                                if !is_winansi_char(ch) {
-                                    entry.1.insert(ttf.glyph_id(ch), ch);
-                                }
+                    {
+                        let slot = style_slot_index(pg.font_family, sp.bold, sp.italic);
+                        let entry = unicode_by_slot
+                            .entry(slot)
+                            .or_insert_with(|| (ttf, BTreeMap::new()));
+                        for ch in sp.text.chars() {
+                            if !is_winansi_char(ch) {
+                                entry.1.insert(ttf.glyph_id(ch), ch);
                             }
                         }
                     }
@@ -487,15 +486,15 @@ fn build_page_content_stream(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(4096);
 
-    if let Some(ref tint_name) = page.paper_tint {
-        if let Some((r, g, b)) = revision_paper_rgb(tint_name) {
-            writeln!(
-                &mut out,
-                "q {:.3} {:.3} {:.3} rg 0 0 {:.2} {:.2} re f Q",
-                r, g, b, page.width_pt, page.height_pt
-            )
-            .unwrap();
-        }
+    if let Some(ref tint_name) = page.paper_tint
+        && let Some((r, g, b)) = revision_paper_rgb(tint_name)
+    {
+        writeln!(
+            &mut out,
+            "q {:.3} {:.3} {:.3} rg 0 0 {:.2} {:.2} re f Q",
+            r, g, b, page.width_pt, page.height_pt
+        )
+        .unwrap();
     }
 
     if let Some(wm) = watermark {
@@ -659,11 +658,11 @@ fn split_winansi_segments(s: &str) -> Vec<(bool, String)> {
     let mut out: Vec<(bool, String)> = Vec::new();
     for ch in s.chars() {
         let wa = is_winansi_char(ch);
-        if let Some(last) = out.last_mut() {
-            if last.0 == wa {
-                last.1.push(ch);
-                continue;
-            }
+        if let Some(last) = out.last_mut()
+            && last.0 == wa
+        {
+            last.1.push(ch);
+            continue;
         }
         out.push((wa, ch.to_string()));
     }
@@ -834,7 +833,7 @@ impl PdfBuilder {
             let id = i + 1;
             let body = obj_opt.unwrap_or_else(|| b"null".to_vec());
             offsets.push(buf.len());
-            write!(&mut buf, "{} 0 obj\n", id).unwrap();
+            writeln!(&mut buf, "{} 0 obj", id).unwrap();
             buf.extend_from_slice(&body);
             buf.extend_from_slice(b"\nendobj\n");
         }
@@ -843,7 +842,7 @@ impl PdfBuilder {
         writeln!(&mut buf, "xref\n0 {}", count + 1).unwrap();
         buf.extend_from_slice(b"0000000000 65535 f \n");
         for &off in &offsets[1..] {
-            write!(&mut buf, "{:010} 00000 n \n", off).unwrap();
+            writeln!(&mut buf, "{:010} 00000 n ", off).unwrap();
         }
 
         write!(

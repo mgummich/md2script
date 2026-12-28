@@ -265,7 +265,7 @@ impl TrueTypeFont {
                 let e = orig_offsets[gid + 1];
                 if e > s && e <= glyf_bytes.len() {
                     new_glyf.extend_from_slice(&glyf_bytes[s..e]);
-                    while new_glyf.len() % 4 != 0 {
+                    while !new_glyf.len().is_multiple_of(4) {
                         new_glyf.push(0);
                     }
                 }
@@ -331,7 +331,7 @@ impl TrueTypeFont {
                 out_tables.push((*opt_tag, self.raw_ttf[toff..toff + tlen].to_vec()));
             }
         }
-        out_tables.sort_by(|a, b| a.0.cmp(&b.0));
+        out_tables.sort_by_key(|a| a.0);
 
         let n_tabs = out_tables.len();
         let entry_sel = (usize::BITS - 1 - n_tabs.leading_zeros()) as u16;
@@ -364,7 +364,7 @@ impl TrueTypeFont {
             sfnt[rec_off + 12..rec_off + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
 
             sfnt.extend_from_slice(data);
-            while sfnt.len() % 4 != 0 {
+            while !sfnt.len().is_multiple_of(4) {
                 sfnt.push(0);
             }
             cur_offset = sfnt.len();
@@ -507,19 +507,18 @@ fn load_ttf_candidates_for_slot(
         ),
     };
 
-    if let Ok(custom) = std::env::var("MD2SCRIPT_TTF_PATH") {
-        if let Ok(bytes) = std::fs::read(&custom) {
-            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
-                return Some(parsed);
-            }
-        }
+    if let Ok(custom) = std::env::var("MD2SCRIPT_TTF_PATH")
+        && let Ok(bytes) = std::fs::read(&custom)
+        && let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name)
+    {
+        return Some(parsed);
     }
 
     for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
-                return Some(parsed);
-            }
+        if let Ok(bytes) = std::fs::read(p)
+            && let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name)
+        {
+            return Some(parsed);
         }
     }
 
@@ -530,10 +529,10 @@ fn load_ttf_candidates_for_slot(
         "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ] {
-        if let Ok(bytes) = std::fs::read(fallback) {
-            if let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name) {
-                return Some(parsed);
-            }
+        if let Ok(bytes) = std::fs::read(fallback)
+            && let Ok(parsed) = TrueTypeFont::parse_named(bytes, ps_name)
+        {
+            return Some(parsed);
         }
     }
     None
@@ -560,11 +559,10 @@ fn parse_sfnt_directory(raw_ttf: &[u8]) -> Result<HashMap<[u8; 4], (usize, usize
 
 fn sfnt_checksum(data: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
-    for c in &mut chunks {
-        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &c in chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes(c));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u8; 4];
         tail[..rem.len()].copy_from_slice(rem);
@@ -698,6 +696,8 @@ pub fn decode_image_for_pdf(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     Err(anyhow!("Unsupported image format (expected PNG or JPEG)"))
 }
 
+/// Resolve and decode a workspace image strictly contained inside `scripts_dir`
+/// (either `/api/assets/<filename>` under `.workspace/assets/` or a relative/canonical path inside `scripts_dir`).
 pub fn load_workspace_image(
     scripts_dir: Option<&Path>,
     url_or_path: &str,
@@ -710,18 +710,33 @@ pub fn load_workspace_image(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let clean = url_or_path.trim();
-        if let Some(asset_name) = clean.strip_prefix("/api/assets/") {
-            if let Some(dir) = scripts_dir {
-                let p = dir.join(".workspace").join("assets").join(asset_name);
-                if let Ok(b) = std::fs::read(p) {
-                    return decode_image_for_pdf(&b).ok();
-                }
+        if clean.is_empty() {
+            return None;
+        }
+        let root = scripts_dir?;
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+
+        let candidate = if let Some(asset_raw) = clean.strip_prefix("/api/assets/") {
+            let safe_name = Path::new(asset_raw).file_name()?.to_str()?;
+            if safe_name != asset_raw || safe_name.starts_with('.') {
+                return None;
             }
+            canonical_root.join(".workspace").join("assets").join(safe_name)
+        } else {
+            let rel_or_abs = Path::new(clean);
+            if rel_or_abs.is_absolute() {
+                rel_or_abs.to_path_buf()
+            } else {
+                canonical_root.join(rel_or_abs)
+            }
+        };
+
+        let canonical_target = std::fs::canonicalize(candidate).ok()?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return None;
         }
-        if let Ok(b) = std::fs::read(clean) {
-            return decode_image_for_pdf(&b).ok();
-        }
-        None
+        let bytes = std::fs::read(canonical_target).ok()?;
+        decode_image_for_pdf(&bytes).ok()
     }
 }
 
@@ -737,7 +752,7 @@ fn decode_jpeg_header(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
             i += 1;
             continue;
         }
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+        if matches!(marker, 0xC0..=0xC2) {
             let height = be_u16(bytes, i + 5) as u32;
             let width = be_u16(bytes, i + 7) as u32;
             let comps = bytes[i + 9];
@@ -793,8 +808,8 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
                 color_type = chunk[9];
             }
             b"PLTE" => {
-                for rgb in chunk.chunks_exact(3) {
-                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                for &rgb in chunk.as_chunks::<3>().0 {
+                    palette.push(rgb);
                 }
             }
             b"IDAT" => idat_compressed.extend_from_slice(chunk),
@@ -870,7 +885,7 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
                 }
             }
             4 => {
-                for px in cur_row.chunks_exact(2) {
+                for &px in cur_row.as_chunks::<2>().0 {
                     rgb_out.extend_from_slice(&[px[0], px[0], px[0]]);
                     if let Some(ref mut al) = alpha_out {
                         al.push(px[1]);
@@ -878,7 +893,7 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
                 }
             }
             6 => {
-                for px in cur_row.chunks_exact(4) {
+                for &px in cur_row.as_chunks::<4>().0 {
                     rgb_out.extend_from_slice(&[px[0], px[1], px[2]]);
                     if let Some(ref mut al) = alpha_out {
                         al.push(px[3]);

@@ -260,15 +260,15 @@ pub fn parse_fountain(input: &str) -> Document {
         }
 
         // 3. Synopsis: starts with single '=' (already checked not ===)
-        if let Some(rest) = ltrimmed.strip_prefix('=') {
-            if !rest.starts_with('=') {
-                elements.push(Element::Synopsis {
-                    text: rest.trim().to_string(),
-                    line: line.no,
-                });
-                i += 1;
-                continue;
-            }
+        if let Some(rest) = ltrimmed.strip_prefix('=')
+            && !rest.starts_with('=')
+        {
+            elements.push(Element::Synopsis {
+                text: rest.trim().to_string(),
+                line: line.no,
+            });
+            i += 1;
+            continue;
         }
 
         // 4. Forced Action: starts with '!' (preserve Markdown image syntax `![alt](url)`)
@@ -328,17 +328,17 @@ pub fn parse_fountain(input: &str) -> Document {
         }
 
         // 8. Scene Heading (requires prev_blank)
-        if prev_blank {
-            if let Some((heading, scene_number, forced)) = try_parse_scene_heading(ltrimmed) {
-                elements.push(Element::SceneHeading {
-                    text: heading,
-                    scene_number,
-                    forced,
-                    line: line.no,
-                });
-                i += 1;
-                continue;
-            }
+        if prev_blank
+            && let Some((heading, scene_number, forced)) = try_parse_scene_heading(ltrimmed)
+        {
+            elements.push(Element::SceneHeading {
+                text: heading,
+                scene_number,
+                forced,
+                line: line.no,
+            });
+            i += 1;
+            continue;
         }
 
         // 9. Standard Transition: prev_blank && next_blank && ALL CAPS ending in "TO:"
@@ -353,81 +353,81 @@ pub fn parse_fountain(input: &str) -> Document {
         }
 
         // 10. Character + Dialogue block: prev_blank && !next_blank
-        if prev_blank && !next_blank {
-            if let Some((display_char, base_name, extension, dual)) = try_parse_character(ltrimmed)
-            {
-                let char_line = line.no;
-                let mut parts = Vec::new();
-                i += 1;
+        if prev_blank
+            && !next_blank
+            && let Some((display_char, base_name, extension, dual)) = try_parse_character(ltrimmed)
+        {
+            let char_line = line.no;
+            let mut parts = Vec::new();
+            i += 1;
 
-                while i < body.len() {
-                    let dline = &body[i];
-                    if dline.two_space_blank {
-                        parts.push(DialoguePart::Blank { line: dline.no });
-                        i += 1;
-                        continue;
-                    }
-                    if dline.is_blank() {
-                        break;
-                    }
-                    let dtrim = dline.raw.trim();
-                    if dtrim.starts_with('(') && dtrim.ends_with(')') && dtrim.len() >= 2 {
-                        parts.push(DialoguePart::Parenthetical {
-                            text: dtrim.to_string(),
-                            line: dline.no,
-                        });
-                    } else {
-                        let text = dtrim.to_string();
-                        let spans = parse_inline_spans(&text);
-                        parts.push(DialoguePart::Speech {
-                            text,
-                            spans,
-                            line: dline.no,
-                        });
-                    }
+            while i < body.len() {
+                let dline = &body[i];
+                if dline.two_space_blank {
+                    parts.push(DialoguePart::Blank { line: dline.no });
                     i += 1;
+                    continue;
                 }
+                if dline.is_blank() {
+                    break;
+                }
+                let dtrim = dline.raw.trim();
+                if dtrim.starts_with('(') && dtrim.ends_with(')') && dtrim.len() >= 2 {
+                    parts.push(DialoguePart::Parenthetical {
+                        text: dtrim.to_string(),
+                        line: dline.no,
+                    });
+                } else {
+                    let text = dtrim.to_string();
+                    let spans = parse_inline_spans(&text);
+                    parts.push(DialoguePart::Speech {
+                        text,
+                        spans,
+                        line: dline.no,
+                    });
+                }
+                i += 1;
+            }
 
-                if parts.is_empty() {
+            if parts.is_empty() {
+                diagnostics.push(Diagnostic {
+                    severity: "warning".to_string(),
+                    message: format!("Character '{}' has no dialogue lines", display_char),
+                    line: char_line,
+                });
+            }
+
+            let block = DialogueBlock {
+                character: display_char,
+                base_name,
+                extension,
+                dual,
+                parts,
+                line: char_line,
+            };
+
+            if dual {
+                if let Some(Element::Dialogue(prev_dialogue)) = elements.last().cloned() {
+                    elements.pop();
+                    let pair_line = prev_dialogue.line;
+                    elements.push(Element::DualDialogue {
+                        left: prev_dialogue,
+                        right: block,
+                        line: pair_line,
+                    });
+                    continue;
+                } else {
                     diagnostics.push(Diagnostic {
                         severity: "warning".to_string(),
-                        message: format!("Character '{}' has no dialogue lines", display_char),
+                        message: "Dual dialogue '^' has no preceding dialogue block to pair with"
+                            .to_string(),
                         line: char_line,
                     });
                 }
-
-                let block = DialogueBlock {
-                    character: display_char,
-                    base_name,
-                    extension,
-                    dual,
-                    parts,
-                    line: char_line,
-                };
-
-                if dual {
-                    if let Some(Element::Dialogue(prev_dialogue)) = elements.last().cloned() {
-                        elements.pop();
-                        let pair_line = prev_dialogue.line;
-                        elements.push(Element::DualDialogue {
-                            left: prev_dialogue,
-                            right: block,
-                            line: pair_line,
-                        });
-                        continue;
-                    } else {
-                        diagnostics.push(Diagnostic {
-                            severity: "warning".to_string(),
-                            message: "Dual dialogue '^' has no preceding dialogue block to pair with"
-                                .to_string(),
-                            line: char_line,
-                        });
-                    }
-                }
-
-                elements.push(Element::Dialogue(block));
-                continue;
             }
+
+            elements.push(Element::Dialogue(block));
+            continue;
         }
 
         // 11. Default: Action paragraph (collect consecutive normal action lines or keep line-accurate)
@@ -668,20 +668,20 @@ fn parse_title_page(lines: &[SourceLine]) -> (Vec<TitleEntry>, usize) {
             continue;
         }
 
-        if let Some((key, val)) = split_title_kv(&line.raw) {
-            if is_valid_title_key(key, line.raw.trim()) {
-                let mut values = Vec::new();
-                if !val.is_empty() {
-                    values.push(val.to_string());
-                }
-                entries.push(TitleEntry {
-                    key: key.to_string(),
-                    values,
-                    line: line.no,
-                });
-                i += 1;
-                continue;
+        if let Some((key, val)) = split_title_kv(&line.raw)
+            && is_valid_title_key(key, line.raw.trim())
+        {
+            let mut values = Vec::new();
+            if !val.is_empty() {
+                values.push(val.to_string());
             }
+            entries.push(TitleEntry {
+                key: key.to_string(),
+                values,
+                line: line.no,
+            });
+            i += 1;
+            continue;
         }
 
         // If the very top started looking like a key-value but hit a non-indented non-kv line before a blank line,
@@ -720,11 +720,9 @@ fn is_valid_title_key(key: &str, full_trimmed: &str) -> bool {
 fn try_parse_scene_heading(ltrimmed: &str) -> Option<(String, Option<String>, bool)> {
     // Forced scene heading: starts with '.' followed by alphanumeric (not '..')
     if let Some(rest) = ltrimmed.strip_prefix('.') {
-        if let Some(first_ch) = rest.chars().next() {
-            if first_ch.is_alphanumeric() {
-                let (clean, num) = extract_scene_number(rest.trim());
-                return Some((clean, num, true));
-            }
+        if rest.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+            let (clean, num) = extract_scene_number(rest.trim());
+            return Some((clean, num, true));
         }
         return None;
     }
@@ -743,8 +741,7 @@ fn try_parse_scene_heading(ltrimmed: &str) -> Option<(String, Option<String>, bo
     ];
 
     for prefix in prefixes {
-        if upper.starts_with(prefix) {
-            let after = &upper[prefix.len()..];
+        if let Some(after) = upper.strip_prefix(prefix) {
             // If prefix didn't end with '.', require space or '.' immediately after so "INTERNAL" doesn't match "INT"
             let valid_boundary = if prefix.ends_with('.') {
                 after.is_empty() || after.starts_with(' ') || after.starts_with('\t') || !after.starts_with('.')
@@ -763,18 +760,18 @@ fn try_parse_scene_heading(ltrimmed: &str) -> Option<(String, Option<String>, bo
 
 fn extract_scene_number(s: &str) -> (String, Option<String>) {
     let trimmed = s.trim_end();
-    if let Some(without_end) = trimmed.strip_suffix('#') {
-        if let Some(hash_pos) = without_end.rfind('#') {
-            let candidate = &without_end[hash_pos + 1..];
-            if !candidate.is_empty()
-                && candidate
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-            {
-                let heading = without_end[..hash_pos].trim_end().to_string();
-                if !heading.is_empty() {
-                    return (heading, Some(candidate.to_string()));
-                }
+    if let Some(without_end) = trimmed.strip_suffix('#')
+        && let Some(hash_pos) = without_end.rfind('#')
+    {
+        let candidate = &without_end[hash_pos + 1..];
+        if !candidate.is_empty()
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            let heading = without_end[..hash_pos].trim_end().to_string();
+            if !heading.is_empty() {
+                return (heading, Some(candidate.to_string()));
             }
         }
     }
@@ -1425,13 +1422,13 @@ pub fn rename_character(input: &str, old_name: &str, new_name: &str) -> (String,
                     total_replacements += c;
                 }
             }
-            if old_title != old_upper {
-                if let Some(ref re) = re_title {
-                    let c = re.find_iter(&updated).count();
-                    if c > 0 {
-                        updated = re.replace_all(&updated, new_title.as_str()).into_owned();
-                        total_replacements += c;
-                    }
+            if old_title != old_upper
+                && let Some(ref re) = re_title
+            {
+                let c = re.find_iter(&updated).count();
+                if c > 0 {
+                    updated = re.replace_all(&updated, new_title.as_str()).into_owned();
+                    total_replacements += c;
                 }
             }
             out_lines.push(updated);
@@ -1457,11 +1454,34 @@ fn to_title_case(s: &str) -> String {
         .join(" ")
 }
 
-pub fn sanitize_slug(input: &str) -> String {
-    let plain: String = parse_inline_spans(input)
+/// Strip Fountain inline emphasis markers (`**`, `*`, `_`, `\`) and return trimmed plain text.
+pub fn plain_text_from_fountain(input: &str) -> String {
+    parse_inline_spans(input)
         .into_iter()
         .map(|s| s.text)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Escape `&`, `<`, `>`, `"`, and `'` in a single pass for HTML5, XHTML, EPUB 3, and XML 1.0 output.
+pub fn escape_html_or_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn sanitize_slug(input: &str) -> String {
+    let plain = plain_text_from_fountain(input);
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in plain.chars() {

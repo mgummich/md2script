@@ -1,3 +1,5 @@
+import { escapeHtml as esc } from "./modals.js";
+
 const CHAR_PALETTE = [
   "#f472b6",
   "#5cc8ff",
@@ -204,12 +206,4 @@ function buildMiniPageSvgCard(pg, idx, charColorMap) {
       </div>
     </div>
   `;
-}
-
-function esc(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
