@@ -8,7 +8,10 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 pub const WORKSPACE_DB_FILENAME: &str = "studio.db";
@@ -133,6 +136,122 @@ pub fn sha256_hex(content: &str) -> String {
     out
 }
 
+#[cfg(unix)]
+const MAX_IDLE_CONNS_PER_DB: usize = 4;
+
+#[cfg(unix)]
+struct DbPoolBucket {
+    dev: u64,
+    ino: u64,
+    idle: Vec<Connection>,
+}
+
+#[cfg(unix)]
+fn db_pool() -> &'static StdMutex<HashMap<PathBuf, DbPoolBucket>> {
+    static POOL: OnceLock<StdMutex<HashMap<PathBuf, DbPoolBucket>>> = OnceLock::new();
+    POOL.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+struct PooledConnection {
+    conn: Option<Connection>,
+    #[cfg(unix)]
+    db_path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection active")
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(conn) = self.conn.take() {
+            use std::os::unix::fs::MetadataExt;
+            // Never return a connection with an open transaction or an unlinked/recreated inode.
+            if !conn.is_autocommit() {
+                return;
+            }
+            if let Ok(meta) = std::fs::metadata(&self.db_path)
+                && meta.dev() == self.dev
+                && meta.ino() == self.ino
+                && let Ok(mut map) = db_pool().lock()
+            {
+                let bucket = map
+                    .entry(self.db_path.clone())
+                    .or_insert_with(|| DbPoolBucket {
+                        dev: self.dev,
+                        ino: self.ino,
+                        idle: Vec::with_capacity(MAX_IDLE_CONNS_PER_DB),
+                    });
+                if bucket.dev != self.dev || bucket.ino != self.ino {
+                    bucket.dev = self.dev;
+                    bucket.ino = self.ino;
+                    bucket.idle.clear();
+                }
+                if bucket.idle.len() < MAX_IDLE_CONNS_PER_DB {
+                    bucket.idle.push(conn);
+                }
+            }
+        }
+    }
+}
+
+fn checkout_connection(scripts_dir: &Path) -> Result<PooledConnection> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let db_path = workspace_db_path(scripts_dir);
+        if let Ok(meta) = std::fs::metadata(&db_path) {
+            let dev = meta.dev();
+            let ino = meta.ino();
+            if let Ok(mut map) = db_pool().lock()
+                && let Some(bucket) = map.get_mut(&db_path)
+            {
+                if bucket.dev == dev && bucket.ino == ino {
+                    if let Some(conn) = bucket.idle.pop() {
+                        return Ok(PooledConnection {
+                            conn: Some(conn),
+                            db_path,
+                            dev,
+                            ino,
+                        });
+                    }
+                } else {
+                    // Workspace DB was deleted and recreated; evict stale file descriptors.
+                    bucket.idle.clear();
+                }
+            }
+        }
+        let conn = open_connection(scripts_dir)?;
+        let meta = std::fs::metadata(&db_path)?;
+        Ok(PooledConnection {
+            conn: Some(conn),
+            db_path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PooledConnection {
+            conn: Some(open_connection(scripts_dir)?),
+        })
+    }
+}
+
 /// Run a synchronous SQLite operation on Tokio's blocking pool so async reactor threads
 /// never stall on disk I/O, WAL locks, or Argon2id hashing.
 pub async fn with_db<T, F>(scripts_dir: &Path, op: F) -> Result<T>
@@ -142,7 +261,7 @@ where
 {
     let dir = scripts_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut conn = open_connection(&dir)?;
+        let mut conn = checkout_connection(&dir)?;
         op(&mut conn)
     })
     .await
@@ -215,7 +334,13 @@ fn migrate_legacy_workspace_files(tx: &Transaction<'_>, meta_dir: &Path) -> Resu
             tx.execute(
                 "INSERT OR IGNORE INTO users (username, salt, password_hash, role, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![u.username, u.salt, u.password_hash, role_to_str(u.role), u.created_at],
+                params![
+                    u.username,
+                    u.salt,
+                    u.password_hash,
+                    role_to_str(u.role),
+                    u.created_at
+                ],
             )?;
         }
         migrated.push(users_path);
@@ -270,7 +395,10 @@ fn migrate_legacy_workspace_files(tx: &Transaction<'_>, meta_dir: &Path) -> Resu
     {
         tx.execute(
             "UPDATE sprint_config SET daily_word_goal = ?1, daily_page_goal = ?2 WHERE id = 1",
-            params![tracker.daily_word_goal as i64, tracker.daily_page_goal as i64],
+            params![
+                tracker.daily_word_goal as i64,
+                tracker.daily_page_goal as i64
+            ],
         )?;
         for entry in tracker.sessions {
             tx.execute(
@@ -387,7 +515,8 @@ pub fn db_load_users(conn: &Connection) -> Result<Vec<UserAccount>> {
             created_at: row.get(4)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub fn db_find_user(conn: &Connection, username: &str) -> Result<Option<UserAccount>> {
@@ -487,7 +616,8 @@ pub fn db_load_sessions(conn: &Connection) -> Result<Vec<PersistedSession>> {
             expires_unix: expires.max(0) as u64,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub fn db_insert_session(
@@ -579,7 +709,8 @@ pub fn db_load_all_shares(conn: &Connection) -> Result<Vec<ShareLink>> {
          ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], map_share_row)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub fn db_list_shares_for_script(conn: &Connection, script_id: &str) -> Result<Vec<ShareLink>> {
@@ -590,7 +721,8 @@ pub fn db_list_shares_for_script(conn: &Connection, script_id: &str) -> Result<V
          ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map(params![script_id], |row| Ok(map_share_row(row)?.redacted()))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub fn db_insert_share(conn: &Connection, link: &ShareLink) -> Result<()> {
@@ -634,9 +766,7 @@ pub fn db_delete_share(conn: &Connection, token: &str) -> Result<bool> {
 
 pub fn db_load_script_meta(conn: &Connection, slug: &str) -> Result<ScriptWorkspaceMeta> {
     let mut stmt = conn.prepare_cached("SELECT meta_json FROM script_meta WHERE slug = ?1")?;
-    let raw: Option<String> = stmt
-        .query_row(params![slug], |row| row.get(0))
-        .optional()?;
+    let raw: Option<String> = stmt.query_row(params![slug], |row| row.get(0)).optional()?;
     match raw {
         Some(json_str) => Ok(serde_json::from_str(&json_str).unwrap_or_default()),
         None => Ok(ScriptWorkspaceMeta::default()),
@@ -668,8 +798,7 @@ pub fn db_save_script_meta(
 pub fn db_load_script_project_summaries(
     conn: &Connection,
 ) -> Result<HashMap<String, (String, Option<String>)>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT slug, project, episode_code FROM script_meta")?;
+    let mut stmt = conn.prepare_cached("SELECT slug, project, episode_code FROM script_meta")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -682,7 +811,10 @@ pub fn db_load_script_project_summaries(
 
 pub fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM crdt_op_log WHERE script_id = ?1", params![slug])?;
+    tx.execute(
+        "DELETE FROM crdt_op_log WHERE script_id = ?1",
+        params![slug],
+    )?;
     tx.execute(
         "DELETE FROM crdt_checkpoints WHERE script_id = ?1",
         params![slug],
@@ -695,11 +827,7 @@ pub fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Result<()>
     Ok(())
 }
 
-pub fn db_insert_snapshot(
-    conn: &Connection,
-    slug: &str,
-    rec: &SnapshotRecord,
-) -> Result<()> {
+pub fn db_insert_snapshot(conn: &Connection, slug: &str, rec: &SnapshotRecord) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO snapshots
          (script_id, id, label, revision_color, created_at, git_commit, content, size_bytes)
@@ -736,7 +864,8 @@ pub fn db_list_snapshots(conn: &Connection, slug: &str) -> Result<Vec<SnapshotSu
             size_bytes: size.max(0) as usize,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub fn db_get_snapshot(
@@ -810,7 +939,10 @@ pub fn db_save_sprints_full(conn: &mut Connection, tracker: &SprintTracker) -> R
          ON CONFLICT(id) DO UPDATE SET
              daily_word_goal = excluded.daily_word_goal,
              daily_page_goal = excluded.daily_page_goal",
-        params![tracker.daily_word_goal as i64, tracker.daily_page_goal as i64],
+        params![
+            tracker.daily_word_goal as i64,
+            tracker.daily_page_goal as i64
+        ],
     )?;
     tx.execute("DELETE FROM sprint_entries", [])?;
     for entry in &tracker.sessions {
@@ -905,10 +1037,7 @@ fn load_checkpoint_row(conn: &Connection, script_id: &str) -> Result<Option<Chec
     .map_err(Into::into)
 }
 
-fn load_pending_op_batches(
-    conn: &Connection,
-    script_id: &str,
-) -> Result<Vec<(u64, Vec<CrdtOp>)>> {
+fn load_pending_op_batches(conn: &Connection, script_id: &str) -> Result<Vec<(u64, Vec<CrdtOp>)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT revision, ops_json
          FROM crdt_op_log
@@ -1016,8 +1145,7 @@ pub fn db_append_crdt_ops(
             )
             .optional()?;
         let text = current_crdt_for_compaction.text();
-        let (disk_sha, base_txt) =
-            existing_disk.unwrap_or_else(|| (sha256_hex(&text), text));
+        let (disk_sha, base_txt) = existing_disk.unwrap_or_else(|| (sha256_hex(&text), text));
         write_checkpoint_and_truncate_tx(
             &tx,
             script_id,
@@ -1047,7 +1175,15 @@ pub fn db_checkpoint_crdt_for_disk(
 ) -> Result<()> {
     let disk_sha = sha256_hex(disk_content);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write_checkpoint_and_truncate_tx(&tx, script_id, revision, &disk_sha, disk_content, crdt, false)?;
+    write_checkpoint_and_truncate_tx(
+        &tx,
+        script_id,
+        revision,
+        &disk_sha,
+        disk_content,
+        crdt,
+        false,
+    )?;
     tx.commit()?;
     Ok(())
 }

@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a parsing, pagination, PDF/EPUB/DOCX export, Melter, or Studio UI bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise summary of the unexpected behavior.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - Fountain / Markdown Parser
+        - Pagination & Knuth-Plass Layout (14 Modes)
+        - PDF / TrueType Unicode Subsetting / Images
+        - EPUB 3 / DOCX / FDX / Melter Interop
+        - Web Studio UI / Offline WASM PWA
+        - Real-Time CRDT WebSocket Co-Editing
+        - WAL SQLite Store / Auth / Share Links
+        - CLI / Docker
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Fountain snippet or reproduction steps
+      render: markdown
+      placeholder: |
+        INT. LAB - NIGHT
+
+        NADIA
+        Minimal snippet that triggers the issue...
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, Browser, Rust / Docker version)
+      placeholder: "macOS 15 / Safari 18 / md2script 0.1.0"

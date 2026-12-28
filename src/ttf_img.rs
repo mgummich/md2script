@@ -1,5 +1,5 @@
 use crate::layout::FontFamily;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use flate2::read::ZlibDecoder;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -161,24 +161,12 @@ impl TrueTypeFont {
 
     fn try_subset(&self, used_gids: &BTreeSet<u16>) -> Result<Vec<u8>> {
         let tables = parse_sfnt_directory(&self.raw_ttf)?;
-        let &(head_off, head_len) = tables
-            .get(b"head")
-            .ok_or_else(|| anyhow!("Missing head"))?;
-        let &(hhea_off, hhea_len) = tables
-            .get(b"hhea")
-            .ok_or_else(|| anyhow!("Missing hhea"))?;
-        let &(maxp_off, maxp_len) = tables
-            .get(b"maxp")
-            .ok_or_else(|| anyhow!("Missing maxp"))?;
-        let &(hmtx_off, hmtx_len) = tables
-            .get(b"hmtx")
-            .ok_or_else(|| anyhow!("Missing hmtx"))?;
-        let &(loca_off, loca_len) = tables
-            .get(b"loca")
-            .ok_or_else(|| anyhow!("Missing loca"))?;
-        let &(glyf_off, glyf_len) = tables
-            .get(b"glyf")
-            .ok_or_else(|| anyhow!("Missing glyf"))?;
+        let &(head_off, head_len) = tables.get(b"head").ok_or_else(|| anyhow!("Missing head"))?;
+        let &(hhea_off, hhea_len) = tables.get(b"hhea").ok_or_else(|| anyhow!("Missing hhea"))?;
+        let &(maxp_off, maxp_len) = tables.get(b"maxp").ok_or_else(|| anyhow!("Missing maxp"))?;
+        let &(hmtx_off, hmtx_len) = tables.get(b"hmtx").ok_or_else(|| anyhow!("Missing hmtx"))?;
+        let &(loca_off, loca_len) = tables.get(b"loca").ok_or_else(|| anyhow!("Missing loca"))?;
+        let &(glyf_off, glyf_len) = tables.get(b"glyf").ok_or_else(|| anyhow!("Missing glyf"))?;
 
         if head_len < 54 || hhea_len < 36 || maxp_len < 6 {
             return Err(anyhow!("Truncated core SFNT tables"));
@@ -721,7 +709,10 @@ pub fn load_workspace_image(
             if safe_name != asset_raw || safe_name.starts_with('.') {
                 return None;
             }
-            canonical_root.join(".workspace").join("assets").join(safe_name)
+            canonical_root
+                .join(".workspace")
+                .join("assets")
+                .join(safe_name)
         } else {
             let rel_or_abs = Path::new(clean);
             if rel_or_abs.is_absolute() {

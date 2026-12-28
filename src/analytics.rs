@@ -2,7 +2,7 @@ use crate::fountain::{DialoguePart, Document, Element, OutlineNode};
 use crate::layout::LaidOutScript;
 use crate::pdf::render_report_pdf;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkNode {
@@ -177,15 +177,20 @@ pub fn analyze_script(
         })
         .collect();
 
+    let scene_char_sets: Vec<HashSet<&str>> = flat_scenes
+        .iter()
+        .map(|s| s.characters.iter().map(String::as_str).collect())
+        .collect();
+
     let character_matrix: Vec<CharacterMatrixRow> = laid
         .stats
         .characters
         .iter()
         .take(25)
         .map(|c| {
-            let presence = flat_scenes
+            let presence = scene_char_sets
                 .iter()
-                .map(|s| s.characters.contains(&c.name))
+                .map(|set| set.contains(c.name.as_str()))
                 .collect();
             CharacterMatrixRow {
                 character: c.name.clone(),
@@ -196,7 +201,13 @@ pub fn analyze_script(
         .collect();
 
     // Representation breakdown by group (Gender / Role tags)
-    let total_dial_words = laid.stats.characters.iter().map(|c| c.words).sum::<usize>().max(1);
+    let total_dial_words = laid
+        .stats
+        .characters
+        .iter()
+        .map(|c| c.words)
+        .sum::<usize>()
+        .max(1);
     let mut group_agg: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     for c in &laid.stats.characters {
         let g = lookup_group(&c.name);
@@ -249,11 +260,8 @@ pub fn analyze_script(
         let occupied = (action_lines + dialogue_lines + heading_lines).min(max_rows);
         let white_space_pct = ((max_rows - occupied) * 100) / max_rows;
         // Tempo pulse: higher scene cuts + rapid back-and-forth cues + crisp whitespace = higher pulse
-        let raw_tempo = 35
-            + (heading_lines * 16)
-            + (char_cues * 5)
-            + (white_space_pct / 3)
-            - (occupied / 3);
+        let raw_tempo =
+            35 + (heading_lines * 16) + (char_cues * 5) + (white_space_pct / 3) - (occupied / 3);
         let tempo_score = raw_tempo.clamp(12, 98);
 
         page_balance.push(PageBalancePoint {
@@ -308,24 +316,35 @@ pub fn analyze_script(
             .then_with(|| a.location.cmp(&b.location))
     });
 
+    let normalized_locs: Vec<String> = locations
+        .iter()
+        .map(|l| normalize_loc_for_typo(&l.location))
+        .collect();
     let mut location_warnings = Vec::new();
-    for i in 0..locations.len() {
+    'outer: for i in 0..locations.len() {
+        let a = &locations[i];
+        if a.location.len() < 5 {
+            continue;
+        }
+        let norm_a = &normalized_locs[i];
         for j in (i + 1)..locations.len() {
-            let a = &locations[i];
             let b = &locations[j];
-            if a.location != b.location && a.location.len() >= 5 && b.location.len() >= 5 {
-                let norm_a = normalize_loc_for_typo(&a.location);
-                let norm_b = normalize_loc_for_typo(&b.location);
-                let dist = levenshtein(&norm_a, &norm_b);
-                if (norm_a == norm_b || (dist <= 2 && norm_a.len() >= 7))
-                    && location_warnings.len() < 15
-                {
-                    location_warnings.push(LocationTypoWarning {
-                        loc_a: a.location.clone(),
-                        loc_b: b.location.clone(),
-                        line_a: a.first_line,
-                        line_b: b.first_line,
-                    });
+            if b.location.len() < 5 || a.location == b.location {
+                continue;
+            }
+            let norm_b = &normalized_locs[j];
+            if norm_a.len().abs_diff(norm_b.len()) > 2 {
+                continue;
+            }
+            if norm_a == norm_b || (norm_a.len() >= 7 && levenshtein(norm_a, norm_b) <= 2) {
+                location_warnings.push(LocationTypoWarning {
+                    loc_a: a.location.clone(),
+                    loc_b: b.location.clone(),
+                    line_a: a.first_line,
+                    line_b: b.first_line,
+                });
+                if location_warnings.len() >= 15 {
+                    break 'outer;
                 }
             }
         }
@@ -425,11 +444,26 @@ fn levenshtein(a: &str, b: &str) -> usize {
 fn collect_writer_lints(doc: &Document) -> Vec<WriterLint> {
     let mut lints = Vec::new();
     let weasels = [
-        ("we see", "Camera/audience phrasing ('we see') — consider direct visual action"),
-        ("we hear", "Audience phrasing ('we hear') — describe the sound directly"),
-        ("suddenly", "Filler adverb ('suddenly') weakens immediate action verbs"),
-        ("begins to", "Weak progressive ('begins to') — prefer direct present-tense verb"),
-        ("starts to", "Weak progressive ('starts to') — prefer direct present-tense verb"),
+        (
+            "we see",
+            "Camera/audience phrasing ('we see') — consider direct visual action",
+        ),
+        (
+            "we hear",
+            "Audience phrasing ('we hear') — describe the sound directly",
+        ),
+        (
+            "suddenly",
+            "Filler adverb ('suddenly') weakens immediate action verbs",
+        ),
+        (
+            "begins to",
+            "Weak progressive ('begins to') — prefer direct present-tense verb",
+        ),
+        (
+            "starts to",
+            "Weak progressive ('starts to') — prefer direct present-tense verb",
+        ),
     ];
 
     for el in &doc.elements {
@@ -438,8 +472,9 @@ fn collect_writer_lints(doc: &Document) -> Vec<WriterLint> {
                 if text.chars().count() > 300 {
                     lints.push(WriterLint {
                         kind: "pacing".into(),
-                        message: "Dense action block (>5 lines) — split with a beat for faster read"
-                            .into(),
+                        message:
+                            "Dense action block (>5 lines) — split with a beat for faster read"
+                                .into(),
                         line: *line,
                     });
                 }
@@ -536,7 +571,10 @@ pub fn generate_breakdown_report(
         (ReportKind::Scene, "csv") => {
             let mut csv = String::from("Scene,INT_EXT,Heading,Time,Page,Eighths,Characters\n");
             for (i, s) in flat_scenes.iter().enumerate() {
-                let num = s.scene_number.clone().unwrap_or_else(|| (i + 1).to_string());
+                let num = s
+                    .scene_number
+                    .clone()
+                    .unwrap_or_else(|| (i + 1).to_string());
                 csv.push_str(&format!(
                     "{},{},{},{},{},{},{}\n",
                     csv_cell(&num),
@@ -651,11 +689,17 @@ pub fn generate_breakdown_report(
             let (rep_title, lines) = match kind {
                 ReportKind::Scene => {
                     let mut rows = vec![
-                        format!("{:<6} {:<5} {:<36} {:>4} {:>7}", "SCN#", "ENV", "SCENE HEADING", "PAGE", "1/8THS"),
+                        format!(
+                            "{:<6} {:<5} {:<36} {:>4} {:>7}",
+                            "SCN#", "ENV", "SCENE HEADING", "PAGE", "1/8THS"
+                        ),
                         "-".repeat(66),
                     ];
                     for (i, s) in flat_scenes.iter().enumerate() {
-                        let num = s.scene_number.clone().unwrap_or_else(|| (i + 1).to_string());
+                        let num = s
+                            .scene_number
+                            .clone()
+                            .unwrap_or_else(|| (i + 1).to_string());
                         let h = truncate_col(&s.title, 36);
                         rows.push(format!(
                             "{:<6} {:<5} {:<36} {:>4} {:>7}",
@@ -676,7 +720,10 @@ pub fn generate_breakdown_report(
                 }
                 ReportKind::Location => {
                     let mut rows = vec![
-                        format!("{:<5} {:<36} {:>6} {:>8} {:<10}", "ENV", "LOCATION SET", "SCENES", "1/8THS", "SCN LIST"),
+                        format!(
+                            "{:<5} {:<36} {:>6} {:>8} {:<10}",
+                            "ENV", "LOCATION SET", "SCENES", "1/8THS", "SCN LIST"
+                        ),
                         "-".repeat(68),
                     ];
                     for l in &analytics.locations {
@@ -693,7 +740,10 @@ pub fn generate_breakdown_report(
                 }
                 ReportKind::Character => {
                     let mut rows = vec![
-                        format!("{:<24} {:<14} {:>6} {:>7} {:>7}", "CHARACTER", "GROUP", "CUES", "WORDS", "SCENES"),
+                        format!(
+                            "{:<24} {:<14} {:>6} {:>7} {:>7}",
+                            "CHARACTER", "GROUP", "CUES", "WORDS", "SCENES"
+                        ),
                         "-".repeat(66),
                     ];
                     for c in &laid.stats.characters {

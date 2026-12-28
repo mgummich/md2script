@@ -3,25 +3,25 @@ use crate::fountain::Document;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::layout::layout_script_with_changed_set;
 use crate::layout::{
-    span_width_pt, spans_width_pt, BookmarkEntry, FontFamily, LaidOutPage, LaidOutScript,
-    LayoutOptions, PositionedRun, CHAR_WIDTH_PT, FONT_SIZE_PT,
+    BookmarkEntry, CHAR_WIDTH_PT, FONT_SIZE_PT, FontFamily, LaidOutPage, LaidOutScript,
+    LayoutOptions, PositionedRun, span_width_pt, spans_width_pt,
 };
-use crate::ttf_img::{load_workspace_image, style_slot_index, TrueTypeFont};
+use crate::ttf_img::{TrueTypeFont, load_workspace_image, style_slot_index};
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Result;
-use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use flate2::write::ZlibEncoder;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Cursor;
+use std::io::Write;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
-use zip::write::SimpleFileOptions;
-#[cfg(not(target_arch = "wasm32"))]
 use zip::ZipWriter;
+#[cfg(not(target_arch = "wasm32"))]
+use zip::write::SimpleFileOptions;
 
 pub fn render_pdf(script: &LaidOutScript) -> Vec<u8> {
     render_pdf_with_assets(script, Some(Path::new("scripts")))
@@ -169,12 +169,8 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
             }
         }
 
-        let content_bytes = build_page_content_stream(
-            page,
-            watermark,
-            &embedded_unicode_slots,
-            &page_xobjs,
-        );
+        let content_bytes =
+            build_page_content_stream(page, watermark, &embedded_unicode_slots, &page_xobjs);
         let compressed = zlib_compress(&content_bytes);
 
         let mut stream_obj = Vec::with_capacity(compressed.len() + 80);
@@ -201,12 +197,7 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
 
         let page_dict = format!(
             "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << {} >>{} >> /Contents {} 0 R >>",
-            pages_root_id,
-            page.width_pt,
-            page.height_pt,
-            font_res_map,
-            xobj_res,
-            content_id
+            pages_root_id, page.width_pt, page.height_pt, font_res_map, xobj_res, content_id
         );
         let page_id = builder.add_object(page_dict.into_bytes());
         page_obj_ids.push(page_id);
@@ -224,7 +215,12 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
     );
     builder.set_object(pages_root_id, pages_dict.into_bytes());
 
-    let outlines_id = build_outlines(&mut builder, &script.bookmarks, &page_obj_ids, &script.pages);
+    let outlines_id = build_outlines(
+        &mut builder,
+        &script.bookmarks,
+        &page_obj_ids,
+        &script.pages,
+    );
 
     let catalog_dict = if let Some(oid) = outlines_id {
         format!(
@@ -344,16 +340,17 @@ pub fn render_watermarked_batch_zip(
     let zip_opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
+    // Paginate & typeset once; watermarks are stamped at PDF stream emission time without altering pagination.
+    let mut laid = layout_script_with_changed_set(doc, base_options.clone(), changed_set);
+
     for recipient in recipients {
         let rec = recipient.trim();
         if rec.is_empty() {
             continue;
         }
-        let mut opts = base_options.clone();
-        opts.watermark = Some(rec.to_string());
-        let laid = layout_script_with_changed_set(doc, opts, changed_set);
+        laid.options.watermark = Some(rec.to_string());
         let pdf_bytes = render_pdf(&laid);
-        let rec_slug = crate::server::sanitize_slug(rec);
+        let rec_slug = crate::fountain::sanitize_slug(rec);
         let fname = format!("{}-{}.pdf", base_slug, rec_slug);
         zip.start_file(fname, zip_opts)?;
         zip.write_all(&pdf_bytes)?;
@@ -636,7 +633,15 @@ fn build_page_content_stream(
 
         for (ux, uw) in underlines {
             let uy = pdf_y - 1.75;
-            writeln!(&mut out, "{:.2} {:.2} m {:.2} {:.2} l S", ux, uy, ux + uw, uy).unwrap();
+            writeln!(
+                &mut out,
+                "{:.2} {:.2} m {:.2} {:.2} l S",
+                ux,
+                uy,
+                ux + uw,
+                uy
+            )
+            .unwrap();
         }
     }
 
@@ -644,10 +649,11 @@ fn build_page_content_stream(
 }
 
 fn script_has_non_winansi(script: &LaidOutScript) -> bool {
-    script
-        .pages
-        .iter()
-        .any(|p| p.runs.iter().any(|r| r.spans.iter().any(|s| !is_all_winansi(&s.text))))
+    script.pages.iter().any(|p| {
+        p.runs
+            .iter()
+            .any(|r| r.spans.iter().any(|s| !is_all_winansi(&s.text)))
+    })
 }
 
 fn is_all_winansi(s: &str) -> bool {
@@ -863,7 +869,7 @@ impl PdfBuilder {
 mod tests {
     use super::*;
     use crate::fountain::parse_fountain;
-    use crate::layout::{layout_script, LayoutOptions};
+    use crate::layout::{LayoutOptions, layout_script};
 
     #[test]
     fn generates_valid_pdf_with_xref_outlines_and_watermark() {

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose an enhancement to screenwriting workflows, publishing formats, analytics, or plugins
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Screenwriting or publishing use case
+      description: What workflow or problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work in the Fountain syntax, Web Studio, CLI, or Plugin SDK?
+    validations:
+      required: true

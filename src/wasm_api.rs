@@ -1,7 +1,7 @@
-use crate::analytics::{analyze_script, ScreenplayAnalytics};
+use crate::analytics::{ScreenplayAnalytics, analyze_script};
 use crate::fountain::parse_fountain;
-use crate::layout::{layout_script_with_changed_set, LaidOutScript, LayoutOptions};
-use crate::lookup::{analyze_grammar, lookup_word, GrammarReport};
+use crate::layout::{LaidOutScript, LayoutOptions, layout_script_with_changed_set};
+use crate::lookup::{GrammarReport, analyze_grammar, lookup_word};
 use crate::pdf::render_pdf_with_assets;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;

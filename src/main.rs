@@ -1,17 +1,17 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use md2script::analytics::{analyze_script, generate_breakdown_report, ReportKind};
+use md2script::analytics::{ReportKind, analyze_script, generate_breakdown_report};
 use md2script::fountain::parse_fountain;
 use md2script::interop::{
     export_docx, export_epub, export_fdx, export_formatted_txt, export_html, export_rtf,
     export_textbundle, import_any_to_fountain,
 };
 use md2script::layout::{
-    compute_changed_lines, compute_locked_page_anchors, layout_script_full,
-    layout_script_with_changed_set, LayoutOptions, PaperSize, ScriptMode,
+    LayoutOptions, PaperSize, ScriptMode, compute_changed_lines, compute_locked_page_anchors,
+    layout_script_full, layout_script_with_changed_set,
 };
 use md2script::pdf::render_pdf_with_assets;
-use md2script::server::{build_router, ensure_scripts_dir, sanitize_slug, AppState};
+use md2script::server::{AppState, build_router, ensure_scripts_dir, sanitize_slug};
 use md2script::workspace::{ensure_plugins_dir, has_any_users};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -176,9 +176,7 @@ enum Commands {
         character: Option<String>,
     },
     /// Parse a Fountain / Markdown file and output its outline, stats, and analytics as JSON
-    Inspect {
-        input: PathBuf,
-    },
+    Inspect { input: PathBuf },
 }
 
 #[tokio::main]

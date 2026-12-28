@@ -4,9 +4,9 @@ use crate::store::{
     HydratedCrdtRoom, db_append_crdt_ops, db_checkpoint_crdt_for_disk, db_delete_script_records,
     db_delete_share, db_delete_user, db_find_user, db_get_snapshot, db_has_any_users,
     db_hydrate_crdt_room, db_insert_session, db_insert_share, db_insert_snapshot,
-    db_list_shares_for_script, db_list_snapshots, db_load_all_shares,
-    db_load_script_meta, db_load_script_project_summaries, db_load_sessions, db_load_sprints,
-    db_load_users, db_pending_crdt_op_count, db_record_sprint, db_recover_unflushed_manuscript,
+    db_list_shares_for_script, db_list_snapshots, db_load_all_shares, db_load_script_meta,
+    db_load_script_project_summaries, db_load_sessions, db_load_sprints, db_load_users,
+    db_pending_crdt_op_count, db_record_sprint, db_recover_unflushed_manuscript,
     db_resolve_session, db_resolve_share, db_revoke_session, db_save_script_meta,
     db_save_sprints_full, db_upsert_user, with_db,
 };
@@ -209,8 +209,8 @@ pub struct PersistedSession {
 pub fn hash_secret_argon2id(secret: &str) -> Result<String> {
     let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
         .map_err(|e| anyhow!("Salt encode error: {}", e))?;
-    let params = Params::new(19_456, 2, 1, None)
-        .map_err(|e| anyhow!("Argon2id params error: {}", e))?;
+    let params =
+        Params::new(19_456, 2, 1, None).map_err(|e| anyhow!("Argon2id params error: {}", e))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let phc = argon
         .hash_password(secret.as_bytes(), &salt)
@@ -219,7 +219,11 @@ pub fn hash_secret_argon2id(secret: &str) -> Result<String> {
     Ok(phc)
 }
 
-pub fn verify_secret_argon2id_or_legacy(secret: &str, stored_hash: &str, legacy_salt: &str) -> bool {
+pub fn verify_secret_argon2id_or_legacy(
+    secret: &str,
+    stored_hash: &str,
+    legacy_salt: &str,
+) -> bool {
     if stored_hash.starts_with("$argon2") {
         let Ok(parsed) = PasswordHash::new(stored_hash) else {
             return false;
@@ -362,11 +366,17 @@ pub async fn create_persisted_session(
         expires_unix: now.saturating_add(ttl_secs.max(60)),
     };
     let to_save = sess.clone();
-    with_db(scripts_dir, move |conn| db_insert_session(conn, &to_save, now)).await?;
+    with_db(scripts_dir, move |conn| {
+        db_insert_session(conn, &to_save, now)
+    })
+    .await?;
     Ok(sess)
 }
 
-pub async fn resolve_persisted_session(scripts_dir: &Path, token: &str) -> Option<PersistedSession> {
+pub async fn resolve_persisted_session(
+    scripts_dir: &Path,
+    token: &str,
+) -> Option<PersistedSession> {
     let tok = token.trim().to_string();
     if tok.is_empty() {
         return None;
@@ -392,9 +402,11 @@ pub async fn load_share_links(scripts_dir: &Path) -> Vec<ShareLink> {
 
 pub async fn list_share_links_for_script(scripts_dir: &Path, script_id: &str) -> Vec<ShareLink> {
     let sid = script_id.to_string();
-    with_db(scripts_dir, move |conn| db_list_shares_for_script(conn, &sid))
-        .await
-        .unwrap_or_default()
+    with_db(scripts_dir, move |conn| {
+        db_list_shares_for_script(conn, &sid)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn create_share_link_with_options(
@@ -684,7 +696,10 @@ pub async fn save_script_meta(
 ) -> Result<()> {
     let key = slug.to_string();
     let cloned = meta.clone();
-    with_db(scripts_dir, move |conn| db_save_script_meta(conn, &key, &cloned)).await
+    with_db(scripts_dir, move |conn| {
+        db_save_script_meta(conn, &key, &cloned)
+    })
+    .await
 }
 
 pub async fn load_script_project_summaries(
@@ -697,7 +712,10 @@ pub async fn load_script_project_summaries(
 
 pub async fn delete_script_workspace_records(scripts_dir: &Path, slug: &str) -> Result<()> {
     let key = slug.to_string();
-    with_db(scripts_dir, move |conn| db_delete_script_records(conn, &key)).await
+    with_db(scripts_dir, move |conn| {
+        db_delete_script_records(conn, &key)
+    })
+    .await
 }
 
 pub async fn load_sprints(scripts_dir: &Path) -> SprintTracker {
@@ -753,7 +771,10 @@ pub async fn create_snapshot(
 
     let key = slug.to_string();
     let to_save = rec.clone();
-    with_db(scripts_dir, move |conn| db_insert_snapshot(conn, &key, &to_save)).await?;
+    with_db(scripts_dir, move |conn| {
+        db_insert_snapshot(conn, &key, &to_save)
+    })
+    .await?;
 
     Ok(rec)
 }
@@ -774,10 +795,12 @@ pub async fn get_snapshot(scripts_dir: &Path, slug: &str, snap_id: &str) -> Opti
         return None;
     }
     let key = slug.to_string();
-    with_db(scripts_dir, move |conn| db_get_snapshot(conn, &key, &safe_id))
-        .await
-        .ok()
-        .flatten()
+    with_db(scripts_dir, move |conn| {
+        db_get_snapshot(conn, &key, &safe_id)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub async fn hydrate_crdt_room(
@@ -787,7 +810,10 @@ pub async fn hydrate_crdt_room(
 ) -> Result<HydratedCrdtRoom> {
     let sid = script_id.to_string();
     let disk = disk_content.to_string();
-    with_db(scripts_dir, move |conn| db_hydrate_crdt_room(conn, &sid, &disk)).await
+    with_db(scripts_dir, move |conn| {
+        db_hydrate_crdt_room(conn, &sid, &disk)
+    })
+    .await
 }
 
 pub async fn append_crdt_journal_ops(
@@ -836,9 +862,11 @@ pub async fn recover_unflushed_manuscript(
 
 pub async fn pending_crdt_journal_ops(scripts_dir: &Path, script_id: &str) -> usize {
     let sid = script_id.to_string();
-    with_db(scripts_dir, move |conn| db_pending_crdt_op_count(conn, &sid))
-        .await
-        .unwrap_or(0)
+    with_db(scripts_dir, move |conn| {
+        db_pending_crdt_op_count(conn, &sid)
+    })
+    .await
+    .unwrap_or(0)
 }
 
 async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {

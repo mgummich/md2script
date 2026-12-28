@@ -1,10 +1,10 @@
-use axum::body::{to_bytes, Body};
-use axum::http::{header, Request, StatusCode};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use md2script::fountain::parse_fountain;
 use md2script::interop::{export_fdx, import_fdx};
-use md2script::server::{build_router, ensure_scripts_dir, AppState, ParseResponse};
-use md2script::templates::{builtin_templates, FEATURE_FILM_TEMPLATE};
+use md2script::server::{AppState, ParseResponse, build_router, ensure_scripts_dir};
+use md2script::templates::{FEATURE_FILM_TEMPLATE, builtin_templates};
 use std::path::PathBuf;
 use tower::ServiceExt;
 
@@ -19,7 +19,16 @@ async fn full_screenwriting_suite_end_to_end() {
     let app = build_router(state);
 
     // 1. Studio index & modular JS assets serve cleanly
-    for uri in ["/", "/styles.css", "/app.js", "/corkboard.js", "/timeline.js", "/analytics.js", "/overview.js", "/modals.js"] {
+    for uri in [
+        "/",
+        "/styles.css",
+        "/app.js",
+        "/corkboard.js",
+        "/timeline.js",
+        "/analytics.js",
+        "/overview.js",
+        "/modals.js",
+    ] {
         let res = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -54,7 +63,9 @@ async fn full_screenwriting_suite_end_to_end() {
             .await
             .unwrap();
         assert_eq!(parse_res.status(), StatusCode::OK);
-        let body = to_bytes(parse_res.into_body(), 8 * 1024 * 1024).await.unwrap();
+        let body = to_bytes(parse_res.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
         let parsed: ParseResponse = serde_json::from_slice(&body).unwrap();
         assert!(parsed.laid_out.pages.len() >= 2);
         assert!(!parsed.laid_out.outline.is_empty());
@@ -73,7 +84,10 @@ async fn full_screenwriting_suite_end_to_end() {
             .await
             .unwrap();
         assert_eq!(pdf_res.status(), StatusCode::OK);
-        let pdf_bytes = to_bytes(pdf_res.into_body(), 8 * 1024 * 1024).await.unwrap().to_vec();
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
         assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
         if tpl.id == "feature-film" {
             sample_pdf_bytes = pdf_bytes;
@@ -101,9 +115,12 @@ async fn full_screenwriting_suite_end_to_end() {
         .await
         .unwrap();
     assert_eq!(melt_res.status(), StatusCode::OK);
-    let melt_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(melt_res.into_body(), 4 * 1024 * 1024).await.unwrap())
-            .unwrap();
+    let melt_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(melt_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let melted_fountain = melt_json["fountain"].as_str().unwrap();
     assert!(melted_fountain.contains("THE GLASS HORIZON"));
     assert!(melted_fountain.contains("ROSS ICE SHELF"));
@@ -181,13 +198,17 @@ async fn full_screenwriting_suite_end_to_end() {
         .unwrap();
     assert_eq!(ren_res.status(), StatusCode::OK);
     let ren_val: serde_json::Value =
-        serde_json::from_slice(&to_bytes(ren_res.into_body(), 1024 * 1024).await.unwrap())
-            .unwrap();
+        serde_json::from_slice(&to_bytes(ren_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert!(ren_val["replacements"].as_u64().unwrap() >= 5);
     assert!(ren_val["content"].as_str().unwrap().contains("\nELENA\n"));
 
     // 7. Trelby AD Breakdown Reports (Scene PDF, Location CSV, Character PDF, Dialogue CSV)
-    for (kind, fmt) in [("scene", "pdf"), ("location", "csv"), ("character", "pdf"), ("dialogue", "csv")] {
+    for (kind, fmt) in [
+        ("scene", "pdf"),
+        ("location", "csv"),
+        ("character", "pdf"),
+        ("dialogue", "csv"),
+    ] {
         let rep = app
             .clone()
             .oneshot(
@@ -261,15 +282,20 @@ async fn full_screenwriting_suite_end_to_end() {
         .await
         .unwrap();
     assert_eq!(cmp_res.status(), StatusCode::OK);
-    let cmp_parsed: ParseResponse =
-        serde_json::from_slice(&to_bytes(cmp_res.into_body(), 4 * 1024 * 1024).await.unwrap())
-            .unwrap();
+    let cmp_parsed: ParseResponse = serde_json::from_slice(
+        &to_bytes(cmp_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert!(!cmp_parsed.laid_out.changed_lines.is_empty());
-    assert!(cmp_parsed
-        .laid_out
-        .pages
-        .iter()
-        .any(|p| p.runs.iter().any(|r| r.role == "revision_star")));
+    assert!(
+        cmp_parsed
+            .laid_out
+            .pages
+            .iter()
+            .any(|p| p.runs.iter().any(|r| r.role == "revision_star"))
+    );
 
     // 9. Optional Self-Hosted Auth Token protection
     let mut authed_state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
@@ -278,7 +304,12 @@ async fn full_screenwriting_suite_end_to_end() {
 
     let unauth = authed_app
         .clone()
-        .oneshot(Request::builder().uri("/api/scripts").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -309,8 +340,7 @@ async fn full_screenwriting_suite_end_to_end() {
         .unwrap();
     assert_eq!(lkp_res.status(), StatusCode::OK);
     let lkp_val: serde_json::Value =
-        serde_json::from_slice(&to_bytes(lkp_res.into_body(), 1024 * 1024).await.unwrap())
-            .unwrap();
+        serde_json::from_slice(&to_bytes(lkp_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert!(!lkp_val["synonyms"].as_array().unwrap().is_empty());
 
     let all_modes = [
@@ -372,7 +402,9 @@ async fn full_screenwriting_suite_end_to_end() {
             .await
             .unwrap();
         assert_eq!(pdf_res.status(), StatusCode::OK, "Mode {} PDF failed", mode);
-        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
         let pdf_text = String::from_utf8_lossy(&pdf_bytes);
         assert!(pdf_text.contains("/BaseFont /Times-Roman"));
         assert!(pdf_text.contains("/BaseFont /Helvetica"));
@@ -403,7 +435,9 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
         .await
         .unwrap();
     assert_eq!(wasm_res.status(), StatusCode::OK);
-    let wasm_bytes = to_bytes(wasm_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let wasm_bytes = to_bytes(wasm_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     assert_eq!(&wasm_bytes[0..4], b"\0asm");
 
     for uri in ["/crdt_client.js", "/wasm_client.js"] {
@@ -441,7 +475,9 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
             .await
             .unwrap();
         assert_eq!(pdf_res.status(), StatusCode::OK);
-        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let pdf_bytes = to_bytes(pdf_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
         assert!(
             pdf_bytes.len() < 65_000,
             "Expected subsetted Unicode PDF < 65 KB, got {} bytes",
@@ -629,11 +665,8 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
     // 6. Security Regression Checks: Path Traversal & Reflected Share XSS Blocking
     assert!(md2script::ttf_img::load_workspace_image(Some(&tmp_dir), "/etc/hosts").is_none());
     assert!(
-        md2script::ttf_img::load_workspace_image(
-            Some(&tmp_dir),
-            "/api/assets/../../Cargo.toml"
-        )
-        .is_none()
+        md2script::ttf_img::load_workspace_image(Some(&tmp_dir), "/api/assets/../../Cargo.toml")
+            .is_none()
     );
 
     let traversal_pdf_res = restarted_app
@@ -720,8 +753,8 @@ async fn improvements_1_to_3_typography_wasm_crdt_argon2_end_to_end() {
 }
 
 fn make_tiny_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    use flate2::write::ZlibEncoder;
     use flate2::Compression;
+    use flate2::write::ZlibEncoder;
     use std::io::Write;
 
     fn crc32(bytes: &[u8]) -> u32 {
@@ -781,7 +814,8 @@ async fn deep_engineering_upgrades_end_to_end() {
     let app = build_router(state);
 
     // 1. TrueType /Type0 Identity-H Unicode PDF + /ToUnicode CMap PDF Melter Round-Trip
-    let unicode_script = "INT. MOSCOW STATION - NIGHT\n\nNADIA\nПривет, мир!\n\nELENA\nΚαλημέρα φίλε.\n";
+    let unicode_script =
+        "INT. MOSCOW STATION - NIGHT\n\nNADIA\nПривет, мир!\n\nELENA\nΚαλημέρα φίλε.\n";
     let uni_pdf_res = app
         .clone()
         .oneshot(
@@ -924,7 +958,9 @@ async fn deep_engineering_upgrades_end_to_end() {
         .await
         .unwrap();
     assert_eq!(epub_res.status(), StatusCode::OK);
-    let epub_bytes = to_bytes(epub_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let epub_bytes = to_bytes(epub_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     assert_eq!(&epub_bytes[0..2], b"PK");
     assert!(String::from_utf8_lossy(&epub_bytes).contains("application/epub+zip"));
 
@@ -943,7 +979,9 @@ async fn deep_engineering_upgrades_end_to_end() {
         .await
         .unwrap();
     assert_eq!(docx_res.status(), StatusCode::OK);
-    let docx_bytes = to_bytes(docx_res.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let docx_bytes = to_bytes(docx_res.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     assert_eq!(&docx_bytes[0..2], b"PK");
 
     let docx_imp_res = app
@@ -991,7 +1029,10 @@ async fn deep_engineering_upgrades_end_to_end() {
         inserted_lines.push(format!("Baseline action beat number {} on page one.", i));
     }
     for i in 1..=22 {
-        inserted_lines.push(format!("NEW BLUE REVISION INSERTION LINE {} SPILLING TO 1A.", i));
+        inserted_lines.push(format!(
+            "NEW BLUE REVISION INSERTION LINE {} SPILLING TO 1A.",
+            i
+        ));
     }
     inserted_lines.push("EXT. SECOND PAGE ANCHOR SCENE - NIGHT".to_string());
     for i in 1..=12 {
@@ -1277,10 +1318,8 @@ async fn deep_engineering_upgrades_end_to_end() {
 
 #[tokio::test]
 async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "md2script_sqlite_wal_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("md2script_sqlite_wal_test_{}", std::process::id()));
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     let legacy_ws = tmp_dir.join(".workspace");
     tokio::fs::create_dir_all(&legacy_ws).await.unwrap();
@@ -1356,9 +1395,10 @@ async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
 
     // Verify legacy SHA-256 credentials authenticate AND transparently upgrade to Argon2id
-    let verified = md2script::workspace::verify_user_credentials(&tmp_dir, "veteran", "vintage-pass")
-        .await
-        .expect("legacy user should verify");
+    let verified =
+        md2script::workspace::verify_user_credentials(&tmp_dir, "veteran", "vintage-pass")
+            .await
+            .expect("legacy user should verify");
     assert_eq!(verified.role, md2script::workspace::UserRole::Admin);
     let upgraded_users = md2script::workspace::load_users(&tmp_dir).await;
     assert!(
@@ -1454,10 +1494,9 @@ async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
 
     // 3. Three-Way Merge Recovery When BOTH Crash-Journaled Ops AND External Disk Edits Occur
     let post_recovery_base = "INT. COCKPIT - NIGHT\n\nARIA\nHolding steady. Thrusters at max!\n";
-    let hydrated_2 =
-        md2script::workspace::hydrate_crdt_room(&tmp_dir, "pilot", post_recovery_base)
-            .await
-            .unwrap();
+    let hydrated_2 = md2script::workspace::hydrate_crdt_room(&tmp_dir, "pilot", post_recovery_base)
+        .await
+        .unwrap();
     let mut crdt_2 = hydrated_2.crdt;
     let ops_2 = crdt_2.local_edit_to_text(
         "writer-b",
@@ -1541,6 +1580,45 @@ async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
     }
     let final_sprints = md2script::workspace::load_sprints(&tmp_dir).await;
     assert_eq!(final_sprints.sessions.len(), 1 + 16);
+
+    // 5. Security & Algorithmic Regression Assertions (CSS Hex Color Sanitizer + Batch CRDT Splice Convergence)
+    assert_eq!(md2script::server::sanitize_hex_color("#e5a93c"), "#e5a93c");
+    assert_eq!(md2script::server::sanitize_hex_color("#abc"), "#abc");
+    assert_eq!(
+        md2script::server::sanitize_hex_color("#5cc8ff; position:fixed; inset:0"),
+        "#5cc8ff"
+    );
+    assert_eq!(
+        md2script::server::sanitize_hex_color("url(https://evil.example)"),
+        "#5cc8ff"
+    );
+
+    let seed_doc = "INT. BRIDGE - NIGHT\n\nARIA\nAll systems nominal.\n".repeat(40);
+    let mut peer_1 = md2script::crdt::CrdtDoc::from_initial_text(&seed_doc);
+    let mut peer_2 = md2script::crdt::CrdtDoc::from_initial_text(&seed_doc);
+    let mut peer_3 = md2script::crdt::CrdtDoc::from_initial_text(&seed_doc);
+
+    let pasted_1 = format!(
+        "{}\nEXT. HULL - CONTINUOUS\n\nSparks shower into the void.\n{}",
+        &seed_doc[..240],
+        &seed_doc[260..]
+    );
+    let pasted_2 = format!(
+        "{}\nINT. ENGINE ROOM - CONTINUOUS\n\nCoolant vents hiss loudly.\n{}",
+        &seed_doc[..240],
+        &seed_doc[240..]
+    );
+    let batch_1 = peer_1.local_edit_to_text("p1", &pasted_1);
+    let batch_2 = peer_2.local_edit_to_text("p2", &pasted_2);
+    peer_1.apply_ops(&batch_2);
+    peer_2.apply_ops(&batch_1);
+
+    let mut rev_ops: Vec<_> = batch_2.into_iter().rev().collect();
+    rev_ops.extend(batch_1.into_iter().rev());
+    peer_3.apply_ops(&rev_ops);
+
+    assert_eq!(peer_1.text(), peer_2.text());
+    assert_eq!(peer_1.text(), peer_3.text());
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }

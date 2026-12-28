@@ -1,0 +1,14 @@
+target/
+.git/
+.github/
+docs/
+site/
+mkdocs.yml
+scripts/.workspace/
+scripts/*.local.*
+*.pdf
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+.venv/

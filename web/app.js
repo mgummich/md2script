@@ -335,6 +335,11 @@ function classifyFountainLines(lines) {
   return roles;
 }
 
+function sanitizeHexColor(raw) {
+  const s = String(raw || "").trim();
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s : "#5cc8ff";
+}
+
 /* SYNTAX HIGHLIGHTING + FOCUS MODE + REVISION LINE MARKERS */
 function renderSyntaxHighlight(text, activeLine) {
   const lines = text.split("\n");
@@ -412,11 +417,12 @@ function renderSyntaxHighlight(text, activeLine) {
     let extraStyle = "";
     if (linePeers?.length) {
       cls += " peer-cursor-line";
-      extraStyle = ` style="--peer-col:${escapeHtml(linePeers[0].color || "#5cc8ff")}"`;
+      const safePrimaryCol = sanitizeHexColor(linePeers[0].color);
+      extraStyle = ` style="--peer-col:${safePrimaryCol}"`;
       peerFlags = linePeers
         .map(
           (p) =>
-            `<span class="peer-cursor-flag" style="--peer-col:${escapeHtml(p.color || "#5cc8ff")}">${escapeHtml(p.username || "Peer")}</span>`
+            `<span class="peer-cursor-flag" style="--peer-col:${sanitizeHexColor(p.color)}">${escapeHtml(p.username || "Peer")}</span>`
         )
         .join("");
     }
@@ -1396,23 +1402,53 @@ function jumpToLineAndPreview(lineNo, pageNo) {
   }
 }
 
-function updateCursorStatus() {
+function applyActiveLineClasses(prevLine, nextLine) {
+  const children = els.backdrop.children;
+  if (!children || children.length === 0) return false;
+  const clearBand = (center) => {
+    for (let d = -3; d <= 3; d++) {
+      const el = children[center - 1 + d];
+      if (el) el.classList.remove("active-line", "focus-near");
+    }
+  };
+  clearBand(prevLine);
+  for (let d = -3; d <= 3; d++) {
+    const el = children[nextLine - 1 + d];
+    if (el) el.classList.add(d === 0 ? "active-line" : "focus-near");
+  }
+  return true;
+}
+
+function updateCursorStatus(arg) {
+  const skipHighlight = Boolean(arg && arg.skipHighlight === true);
+  const val = els.editor.value;
   const pos = els.editor.selectionStart || 0;
-  const parts = els.editor.value.slice(0, pos).split("\n");
-  const ln = parts.length;
-  const col = parts[parts.length - 1].length + 1;
+  let ln = 1;
+  let lastNl = -1;
+  let searchFrom = 0;
+  while (searchFrom < pos) {
+    const nl = val.indexOf("\n", searchFrom);
+    if (nl === -1 || nl >= pos) break;
+    ln++;
+    lastNl = nl;
+    searchFrom = nl + 1;
+  }
+  const col = pos - lastNl;
   els.cursorPos.textContent = `Ln ${ln}, Col ${col}`;
 
   if (state.activeLine !== ln) {
+    const prevLine = state.activeLine;
     state.activeLine = ln;
-    renderSyntaxHighlight(els.editor.value, ln);
+    if (!skipHighlight && !applyActiveLineClasses(prevLine, ln)) {
+      renderSyntaxHighlight(val, ln);
+    }
     updateActiveSceneIndicator();
     if (state.laidOut) renderOutlineTree(state.laidOut.outline);
     if (state.showTimeline && state.laidOut) {
       renderTimeline(els.timelineDock, state.laidOut, ln, jumpToLineAndPreview);
     }
     if (document.getElementById("opt-typewriter").checked) {
-      const lineSpan = els.backdrop.querySelector(`.hl-line[data-ln="${ln}"]`);
+      const lineSpan = els.backdrop.children[ln - 1];
       if (lineSpan) {
         const centered = Math.max(0, lineSpan.offsetTop - els.editor.clientHeight * 0.45);
         els.editor.scrollTop = centered;
@@ -1673,7 +1709,7 @@ function emitCrdtDeltaForCurrentText() {
 function onEditorMutated(broadcast = true) {
   setDirty(true);
   stashCrashDraftAndScheduleAutosave();
-  updateCursorStatus();
+  updateCursorStatus({ skipHighlight: true });
   renderSyntaxHighlight(els.editor.value, state.activeLine);
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse();
@@ -1694,7 +1730,7 @@ function updateEditorContent(newText, markDirty = true, broadcast = true) {
     setDirty(true);
     stashCrashDraftAndScheduleAutosave();
   }
-  updateCursorStatus();
+  updateCursorStatus({ skipHighlight: true });
   renderSyntaxHighlight(newText, state.activeLine);
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse(true);

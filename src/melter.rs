@@ -1,5 +1,5 @@
 use crate::interop::{assemble_fountain_blocks, import_plain_text};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use std::collections::HashMap;
@@ -409,7 +409,11 @@ fn extract_positioned_fragments(
                     }
                     out1
                 } else {
-                    raw.iter().copied().filter(|&b| b != 0).map(winansi_to_unicode).collect()
+                    raw.iter()
+                        .copied()
+                        .filter(|&b| b != 0)
+                        .map(winansi_to_unicode)
+                        .collect()
                 }
             }
             PdfTok::LiteralBytes(raw) => {

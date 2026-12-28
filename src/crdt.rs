@@ -55,6 +55,8 @@ pub struct CrdtDoc {
     seen: HashSet<OpId>,
     #[serde(skip)]
     pending: Vec<CrdtOp>,
+    #[serde(skip)]
+    last_idx: usize,
 }
 
 impl CrdtDoc {
@@ -86,6 +88,7 @@ impl CrdtDoc {
             clock,
             seen,
             pending: Vec::new(),
+            last_idx: 0,
         }
     }
 
@@ -99,12 +102,42 @@ impl CrdtDoc {
         }
     }
 
+    /// Locate `target` in `self.nodes` using `O(1)` locality/genesis probes before scanning.
+    fn find_node_index(&mut self, target: &OpId) -> Option<usize> {
+        let len = self.nodes.len();
+        if len == 0 {
+            return None;
+        }
+        for candidate in [
+            self.last_idx,
+            self.last_idx.saturating_add(1),
+            self.last_idx.saturating_sub(1),
+        ] {
+            if candidate < len && &self.nodes[candidate].id == target {
+                self.last_idx = candidate;
+                return Some(candidate);
+            }
+        }
+        if target.site == "0" && target.clock >= 1 {
+            let genesis_guess = (target.clock as usize - 1).min(len - 1);
+            if &self.nodes[genesis_guess].id == target {
+                self.last_idx = genesis_guess;
+                return Some(genesis_guess);
+            }
+        }
+        let found = self.nodes.iter().position(|n| &n.id == target)?;
+        self.last_idx = found;
+        Some(found)
+    }
+
     pub fn text(&self) -> String {
-        self.nodes
-            .iter()
-            .filter(|n| !n.deleted)
-            .map(|n| n.ch)
-            .collect()
+        let mut out = String::with_capacity(self.nodes.len());
+        for n in &self.nodes {
+            if !n.deleted {
+                out.push(n.ch);
+            }
+        }
+        out
     }
 
     pub fn apply_ops(&mut self, ops: &[CrdtOp]) -> usize {
@@ -112,10 +145,72 @@ impl CrdtDoc {
             self.rebuild_index();
         }
         let mut applied = 0usize;
-        for op in ops {
-            if self.apply_op(op.clone()) {
+        let mut i = 0usize;
+        while i < ops.len() {
+            if self.pending.is_empty()
+                && let CrdtOp::Insert {
+                    ref id,
+                    ref after,
+                    ch,
+                } = ops[i]
+                && !self.seen.contains(id)
+            {
+                let first_op = CrdtOp::Insert {
+                    id: id.clone(),
+                    after: after.clone(),
+                    ch,
+                };
+                if self.apply_op(first_op) {
+                    applied += 1;
+                    let mut prev_id = id.clone();
+                    let insert_base = self.last_idx + 1;
+                    let mut cur_depth = self.nodes[self.last_idx].depth;
+                    let mut chain_nodes = Vec::new();
+                    i += 1;
+
+                    while i < ops.len() && self.pending.is_empty() {
+                        if let CrdtOp::Insert {
+                            id: ref next_id,
+                            after: Some(ref parent_id),
+                            ch: next_ch,
+                        } = ops[i]
+                            && parent_id == &prev_id
+                            && !self.seen.contains(next_id)
+                        {
+                            cur_depth = cur_depth.saturating_add(1);
+                            if next_id.clock > self.clock {
+                                self.clock = next_id.clock;
+                            }
+                            self.seen.insert(next_id.clone());
+                            chain_nodes.push(CrdtNode {
+                                id: next_id.clone(),
+                                ch: next_ch,
+                                deleted: false,
+                                depth: cur_depth,
+                            });
+                            prev_id = next_id.clone();
+                            applied += 1;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if !chain_nodes.is_empty() {
+                        let chain_len = chain_nodes.len();
+                        self.nodes.splice(insert_base..insert_base, chain_nodes);
+                        self.last_idx = insert_base + chain_len - 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if self.apply_op(ops[i].clone()) {
                 applied += 1;
             }
+            i += 1;
         }
         applied
     }
@@ -132,7 +227,7 @@ impl CrdtDoc {
                 let (start_scan, target_depth) = match &after {
                     None => (0usize, 1u32),
                     Some(parent_id) => {
-                        let Some(p_idx) = self.nodes.iter().position(|n| &n.id == parent_id) else {
+                        let Some(p_idx) = self.find_node_index(parent_id) else {
                             self.pending.push(CrdtOp::Insert { id, after, ch });
                             return false;
                         };
@@ -172,16 +267,21 @@ impl CrdtDoc {
                         depth: target_depth,
                     },
                 );
+                self.last_idx = idx;
                 self.drain_pending();
                 true
             }
             CrdtOp::Delete { target } => {
-                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
-                    let changed = !node.deleted;
-                    node.deleted = true;
+                if let Some(idx) = self.find_node_index(&target) {
+                    let changed = !self.nodes[idx].deleted;
+                    self.nodes[idx].deleted = true;
                     changed
                 } else {
-                    if !self.pending.iter().any(|p| p == &CrdtOp::Delete { target: target.clone() }) {
+                    if !self.pending.iter().any(|p| {
+                        p == &CrdtOp::Delete {
+                            target: target.clone(),
+                        }
+                    }) {
                         self.pending.push(CrdtOp::Delete { target });
                     }
                     false
@@ -199,7 +299,9 @@ impl CrdtDoc {
             let batch = std::mem::take(&mut self.pending);
             for op in batch {
                 match &op {
-                    CrdtOp::Insert { after: Some(pid), .. } if !self.seen.contains(pid) => {
+                    CrdtOp::Insert {
+                        after: Some(pid), ..
+                    } if !self.seen.contains(pid) => {
                         self.pending.push(op);
                     }
                     CrdtOp::Delete { target } if !self.seen.contains(target) => {
@@ -254,29 +356,48 @@ impl CrdtDoc {
             let node_idx = visible_indices[pre + k];
             let target = self.nodes[node_idx].id.clone();
             self.nodes[node_idx].deleted = true;
+            self.last_idx = node_idx;
             ops.push(CrdtOp::Delete { target });
         }
 
-        let mut prev_id: Option<OpId> = if pre == 0 {
-            None
-        } else {
-            Some(self.nodes[visible_indices[pre - 1]].id.clone())
-        };
+        if !ins_slice.is_empty() {
+            let (insert_at, mut cur_depth, mut prev_id) = if pre == 0 {
+                (0usize, 0u32, None)
+            } else {
+                let p_idx = visible_indices[pre - 1];
+                (
+                    p_idx + 1,
+                    self.nodes[p_idx].depth,
+                    Some(self.nodes[p_idx].id.clone()),
+                )
+            };
 
-        for &ch in ins_slice {
-            self.clock += 1;
-            let id = OpId {
-                clock: self.clock,
-                site: site.to_string(),
-            };
-            let op = CrdtOp::Insert {
-                id: id.clone(),
-                after: prev_id,
-                ch,
-            };
-            self.apply_op(op.clone());
-            prev_id = Some(id);
-            ops.push(op);
+            let mut new_nodes = Vec::with_capacity(ins_slice.len());
+            for &ch in ins_slice {
+                self.clock += 1;
+                cur_depth = cur_depth.saturating_add(1);
+                let id = OpId {
+                    clock: self.clock,
+                    site: site.to_string(),
+                };
+                self.seen.insert(id.clone());
+                ops.push(CrdtOp::Insert {
+                    id: id.clone(),
+                    after: prev_id,
+                    ch,
+                });
+                new_nodes.push(CrdtNode {
+                    id: id.clone(),
+                    ch,
+                    deleted: false,
+                    depth: cur_depth,
+                });
+                prev_id = Some(id);
+            }
+            let ins_len = new_nodes.len();
+            self.nodes.splice(insert_at..insert_at, new_nodes);
+            self.last_idx = insert_at + ins_len - 1;
+            self.drain_pending();
         }
 
         ops

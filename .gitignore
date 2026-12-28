@@ -1,4 +1,6 @@
 /target
+/site
+/.venv
 /scripts/*.local.*
 /scripts/.workspace/
 .DS_Store

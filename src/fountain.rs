@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+
+/// Normalize `\r\n` and bare `\r` to `\n` without allocating when `\r` is absent.
+pub fn normalize_newlines(input: &str) -> Cow<'_, str> {
+    if input.contains('\r') {
+        Cow::Owned(input.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TextSpan {
@@ -200,7 +210,7 @@ impl SourceLine {
 
 /// Parse a strict Fountain 1.1 document into AST + notes + diagnostics.
 pub fn parse_fountain(input: &str) -> Document {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_newlines(input);
     let total_lines = normalized.split('\n').count().max(1);
 
     let (lines, notes, mut diagnostics) = preprocess_boneyard_and_notes(&normalized);
@@ -223,11 +233,7 @@ pub fn parse_fountain(input: &str) -> Document {
             continue;
         }
 
-        let prev_blank = if i == 0 {
-            true
-        } else {
-            body[i - 1].is_blank()
-        };
+        let prev_blank = if i == 0 { true } else { body[i - 1].is_blank() };
         let next_blank = if i + 1 >= body.len() {
             true
         } else {
@@ -273,11 +279,12 @@ pub fn parse_fountain(input: &str) -> Document {
 
         // 4. Forced Action: starts with '!' (preserve Markdown image syntax `![alt](url)`)
         if let Some(rest) = ltrimmed.strip_prefix('!') {
-            let text = if rest.starts_with('[') && rest.contains("](") && rest.trim_end().ends_with(')') {
-                ltrimmed.trim().to_string()
-            } else {
-                rest.to_string()
-            };
+            let text =
+                if rest.starts_with('[') && rest.contains("](") && rest.trim_end().ends_with(')') {
+                    ltrimmed.trim().to_string()
+                } else {
+                    rest.to_string()
+                };
             let spans = parse_inline_spans(&text);
             elements.push(Element::Action {
                 text,
@@ -482,7 +489,9 @@ fn clean_action_line(raw: &str) -> String {
 }
 
 /// Strip `/* ... */` boneyards and extract `[[ ... ]]` notes while preserving 1-based line numbers.
-fn preprocess_boneyard_and_notes(input: &str) -> (Vec<SourceLine>, Vec<InlineNote>, Vec<Diagnostic>) {
+fn preprocess_boneyard_and_notes(
+    input: &str,
+) -> (Vec<SourceLine>, Vec<InlineNote>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut notes = Vec::new();
 
@@ -617,9 +626,8 @@ fn preprocess_boneyard_and_notes(input: &str) -> (Vec<SourceLine>, Vec<InlineNot
         if line_had_meta[i] && !line_had_non_meta[i] {
             continue;
         }
-        let two_space_blank = !line_had_meta[i]
-            && raw_lines[i].len() >= 2
-            && raw_lines[i].chars().all(|c| c == ' ');
+        let two_space_blank =
+            !line_had_meta[i] && raw_lines[i].len() >= 2 && raw_lines[i].chars().all(|c| c == ' ');
         source_lines.push(SourceLine {
             no: i + 1,
             raw: cleaned,
@@ -744,7 +752,10 @@ fn try_parse_scene_heading(ltrimmed: &str) -> Option<(String, Option<String>, bo
         if let Some(after) = upper.strip_prefix(prefix) {
             // If prefix didn't end with '.', require space or '.' immediately after so "INTERNAL" doesn't match "INT"
             let valid_boundary = if prefix.ends_with('.') {
-                after.is_empty() || after.starts_with(' ') || after.starts_with('\t') || !after.starts_with('.')
+                after.is_empty()
+                    || after.starts_with(' ')
+                    || after.starts_with('\t')
+                    || !after.starts_with('.')
             } else {
                 after.starts_with(' ') || after.starts_with('.')
             };
@@ -980,7 +991,11 @@ fn has_closing_single_star(chars: &[char], from: usize) -> bool {
         if chars[j] == '*' {
             // Skip `**` when looking for single `*` unless `***`
             if j + 1 < chars.len() && chars[j + 1] == '*' {
-                if j + 2 < chars.len() && chars[j + 2] == '*' && j > from && !chars[j - 1].is_whitespace() {
+                if j + 2 < chars.len()
+                    && chars[j + 2] == '*'
+                    && j > from
+                    && !chars[j - 1].is_whitespace()
+                {
                     return true;
                 }
                 j += 2;
@@ -1171,7 +1186,11 @@ pub fn build_outline_and_stats(
 
     // Attach inline [[ notes ]] and structured tags (color, storyline/beat, marker, review, omitted)
     for note in &doc.notes {
-        if let Some(target) = flat.iter_mut().rev().find(|item| item.node.line <= note.line) {
+        if let Some(target) = flat
+            .iter_mut()
+            .rev()
+            .find(|item| item.node.line <= note.line)
+        {
             let trimmed = note.text.trim();
             let lower = trimmed.to_ascii_lowercase();
             if let Some(val) = strip_tag_prefix(&lower, trimmed, &["color:", "color "]) {
@@ -1250,7 +1269,12 @@ pub fn build_outline_and_stats(
     }
 
     let mut characters: Vec<CharacterStat> = char_map.into_values().collect();
-    characters.sort_by(|a, b| b.cues.cmp(&a.cues).then_with(|| b.words.cmp(&a.words)).then_with(|| a.name.cmp(&b.name)));
+    characters.sort_by(|a, b| {
+        b.cues
+            .cmp(&a.cues)
+            .then_with(|| b.words.cmp(&a.words))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     let stats = ScriptStats {
         page_count,
@@ -1291,14 +1315,16 @@ fn record_dialogue(
     }
     *dialogue_words += words;
 
-    let entry = char_map.entry(key.clone()).or_insert_with(|| CharacterStat {
-        name: key,
-        cues: 0,
-        lines: 0,
-        words: 0,
-        scenes: 0,
-        first_line: d.line,
-    });
+    let entry = char_map
+        .entry(key.clone())
+        .or_insert_with(|| CharacterStat {
+            name: key,
+            cues: 0,
+            lines: 0,
+            words: 0,
+            scenes: 0,
+            first_line: d.line,
+        });
     entry.cues += 1;
     entry.lines += speech_lines;
     entry.words += words;
@@ -1445,8 +1471,7 @@ fn to_title_case(s: &str) -> String {
             match chars.next() {
                 None => String::new(),
                 Some(first) => {
-                    first.to_uppercase().collect::<String>()
-                        + &chars.as_str().to_lowercase()
+                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
                 }
             }
         })
@@ -1563,24 +1588,37 @@ EXT. SURFACE - DAY
 
         let doc = parse_fountain(src);
         assert_eq!(doc.title_page.len(), 4);
-        assert_eq!(doc.title_value("title").as_deref(), Some("_**THE LAST SIGNAL**_"));
+        assert_eq!(
+            doc.title_value("title").as_deref(),
+            Some("_**THE LAST SIGNAL**_")
+        );
         assert_eq!(doc.title_value("author").as_deref(), Some("Elena Vance"));
         assert_eq!(doc.notes.len(), 1);
         assert_eq!(doc.notes[0].text, "Remember to add ambient sonar sound cue");
 
         // Verify key elements
-        assert!(matches!(&doc.elements[0], Element::Section { depth: 1, title, .. } if title == "Act I"));
-        assert!(matches!(&doc.elements[1], Element::Synopsis { text, .. } if text == "Opening sequence on Europa"));
-        assert!(matches!(&doc.elements[2], Element::Transition { text, forced: true, .. } if text == "FADE IN:"));
+        assert!(
+            matches!(&doc.elements[0], Element::Section { depth: 1, title, .. } if title == "Act I")
+        );
+        assert!(
+            matches!(&doc.elements[1], Element::Synopsis { text, .. } if text == "Opening sequence on Europa")
+        );
+        assert!(
+            matches!(&doc.elements[2], Element::Transition { text, forced: true, .. } if text == "FADE IN:")
+        );
         assert!(matches!(
             &doc.elements[3],
             Element::SceneHeading { text, scene_number: Some(num), forced: false, .. }
             if text == "INT. LISTENING POST - NIGHT" && num == "1A"
         ));
 
-        assert!(matches!(&doc.elements[4], Element::Synopsis { text, .. } if text == "Elena hears an impossible transmission."));
+        assert!(
+            matches!(&doc.elements[4], Element::Synopsis { text, .. } if text == "Elena hears an impossible transmission.")
+        );
         // '...silence' must remain Action (grouped into the 2-line action paragraph), not forced scene heading!
-        assert!(matches!(&doc.elements[5], Element::Action { text, .. } if text.contains("...silence")));
+        assert!(
+            matches!(&doc.elements[5], Element::Action { text, .. } if text.contains("...silence"))
+        );
 
         // Dialogue with two-space intentional blank line
         match &doc.elements[6] {
@@ -1605,7 +1643,9 @@ EXT. SURFACE - DAY
         // Dual dialogue pair (ELENA + MCCLANE ^)
         assert!(matches!(&doc.elements[8], Element::DualDialogue { .. }));
         // Standard transition CUT TO:
-        assert!(matches!(&doc.elements[9], Element::Transition { text, forced: false, .. } if text == "CUT TO:"));
+        assert!(
+            matches!(&doc.elements[9], Element::Transition { text, forced: false, .. } if text == "CUT TO:")
+        );
         // Forced scene heading .SNIPER SCOPE #2#
         assert!(matches!(
             &doc.elements[10],
@@ -1613,11 +1653,15 @@ EXT. SURFACE - DAY
             if text == "SNIPER SCOPE" && num == "2"
         ));
         // Forced action !FADE IN ON TARGET
-        assert!(matches!(&doc.elements[11], Element::Action { text, .. } if text == "FADE IN ON TARGET"));
+        assert!(
+            matches!(&doc.elements[11], Element::Action { text, .. } if text == "FADE IN ON TARGET")
+        );
         // Lyric
         assert!(matches!(&doc.elements[12], Element::Lyric { .. }));
         // Centered
-        assert!(matches!(&doc.elements[13], Element::Action { centered: true, text, .. } if text == "THE END"));
+        assert!(
+            matches!(&doc.elements[13], Element::Action { centered: true, text, .. } if text == "THE END")
+        );
         // PageBreak
         assert!(matches!(&doc.elements[14], Element::PageBreak { .. }));
         // Boneyard scene must be stripped
@@ -1627,8 +1671,20 @@ EXT. SURFACE - DAY
     #[test]
     fn inline_emphasis_handles_nested_and_escaped_markers() {
         let spans = parse_inline_spans("Say _**hello**_ and \\*literal\\* plus *italic*!");
-        assert!(spans.iter().any(|s| s.text == "hello" && s.bold && s.underline && !s.italic));
-        assert!(spans.iter().any(|s| s.text.contains("*literal*") && !s.italic));
-        assert!(spans.iter().any(|s| s.text == "italic" && s.italic && !s.bold));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text == "hello" && s.bold && s.underline && !s.italic)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text.contains("*literal*") && !s.italic)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text == "italic" && s.italic && !s.bold)
+        );
     }
 }

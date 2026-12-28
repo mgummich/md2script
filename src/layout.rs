@@ -1,6 +1,6 @@
 use crate::fountain::{
-    build_outline_and_stats, Diagnostic, DialogueBlock, DialoguePart, Document, Element,
-    InlineNote, OutlineNode, ScriptStats, TextSpan, TitleEntry,
+    Diagnostic, DialogueBlock, DialoguePart, Document, Element, InlineNote, OutlineNode,
+    ScriptStats, TextSpan, TitleEntry, build_outline_and_stats, normalize_newlines,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -287,17 +287,39 @@ pub fn glyph_width_thousandths(ch: char, family: FontFamily, bold: bool) -> u16 
         FontFamily::Courier => 600,
         FontFamily::Helvetica => match ch {
             ' ' => 278,
-            '!' | 'i' | 'l' | '\'' | '|' => if bold { 278 } else { 222 },
+            '!' | 'i' | 'l' | '\'' | '|' => {
+                if bold {
+                    278
+                } else {
+                    222
+                }
+            }
             'I' | 'j' | '.' | ',' | ':' | ';' | '/' => 278,
-            'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '-' => if bold { 333 } else { 315 },
+            'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '-' => {
+                if bold {
+                    333
+                } else {
+                    315
+                }
+            }
             's' | 'c' | 'z' | 'v' | 'x' | 'y' | 'k' | 'J' => 500,
             'a' | 'b' | 'd' | 'e' | 'g' | 'h' | 'n' | 'o' | 'p' | 'q' | 'u' | '0'..='9' => {
-                if bold { 611 } else { 556 }
+                if bold {
+                    611
+                } else {
+                    556
+                }
             }
             'F' | 'L' | 'E' | 'P' | 'S' | 'T' | 'Z' => 611,
             'A' | 'B' | 'C' | 'D' | 'H' | 'K' | 'N' | 'R' | 'U' | 'V' | 'X' | 'Y' | 'w' => 700,
             'G' | 'O' | 'Q' | 'M' => 778,
-            'm' => if bold { 889 } else { 833 },
+            'm' => {
+                if bold {
+                    889
+                } else {
+                    833
+                }
+            }
             'W' => 944,
             '—' => 1000,
             '–' => 556,
@@ -312,7 +334,19 @@ pub fn glyph_width_thousandths(ch: char, family: FontFamily, bold: bool) -> u16 
             'f' | 't' | '(' | ')' | '[' | ']' | '-' | 'I' => 333,
             'r' | 's' => 389,
             'a' | 'c' | 'e' | 'z' => 444,
-            'b' | 'd' | 'g' | 'h' | 'k' | 'n' | 'o' | 'p' | 'q' | 'u' | 'v' | 'x' | 'y'
+            'b'
+            | 'd'
+            | 'g'
+            | 'h'
+            | 'k'
+            | 'n'
+            | 'o'
+            | 'p'
+            | 'q'
+            | 'u'
+            | 'v'
+            | 'x'
+            | 'y'
             | '0'..='9' => 500,
             'E' | 'F' | 'L' | 'P' | 'S' | 'T' | 'Z' => 611,
             'B' | 'C' | 'R' => 667,
@@ -345,10 +379,10 @@ pub fn spans_width_pt(spans: &[TextSpan], family: FontFamily, font_size_pt: f32)
 }
 
 pub fn compute_changed_lines(old_src: &str, new_src: &str) -> HashSet<usize> {
-    let old_norm = old_src.replace("\r\n", "\n").replace('\r', "\n");
-    let new_norm = new_src.replace("\r\n", "\n").replace('\r', "\n");
-    let a: Vec<&str> = old_norm.split('\n').map(|s| s.trim()).collect();
-    let b: Vec<&str> = new_norm.split('\n').map(|s| s.trim()).collect();
+    let old_norm = normalize_newlines(old_src);
+    let new_norm = normalize_newlines(new_src);
+    let a: Vec<&str> = old_norm.split('\n').map(str::trim).collect();
+    let b: Vec<&str> = new_norm.split('\n').map(str::trim).collect();
 
     let n = a.len();
     let m = b.len();
@@ -454,7 +488,10 @@ pub fn compute_locked_page_anchors(
         if target_text.is_empty() {
             continue;
         }
-        if let Some(rel) = new_lines[search_from..].iter().position(|&nl| nl == target_text) {
+        if let Some(rel) = new_lines[search_from..]
+            .iter()
+            .position(|&nl| nl == target_text)
+        {
             let matched_new_ln = search_from + rel + 1;
             anchors.insert(matched_new_ln, page_num);
             search_from = search_from + rel + 1;
@@ -679,13 +716,17 @@ pub fn layout_script_full(
         if in_mid_scene && options.scene_continued && *cur_row > 0 {
             let cont_bot = "(CONTINUED)";
             let bx = right_margin_x - (cont_bot.len() as f32 * CHAR_WIDTH_PT);
-            body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                bx,
-                row_y((*cur_row).min(max_rows)),
-                "continued",
-                vec![plain_span(cont_bot, false, false, false)],
-                None,
-            ));
+            body_pages
+                .last_mut()
+                .unwrap()
+                .runs
+                .push(PositionedRun::basic(
+                    bx,
+                    row_y((*cur_row).min(max_rows)),
+                    "continued",
+                    vec![plain_span(cont_bot, false, false, false)],
+                    None,
+                ));
         }
 
         let (next_base, next_sub) = if locked_mode {
@@ -703,13 +744,17 @@ pub fn layout_script_full(
         *pending_blank_rows = 0;
 
         if in_mid_scene && options.scene_continued {
-            body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                108.0,
-                row_y(0),
-                "continued",
-                vec![plain_span("CONTINUED:", false, false, false)],
-                None,
-            ));
+            body_pages
+                .last_mut()
+                .unwrap()
+                .runs
+                .push(PositionedRun::basic(
+                    108.0,
+                    row_y(0),
+                    "continued",
+                    vec![plain_span("CONTINUED:", false, false, false)],
+                    None,
+                ));
             *cur_row = 2;
         }
     };
@@ -733,7 +778,10 @@ pub fn layout_script_full(
     let mut notes_by_line: HashMap<usize, Vec<&str>> = HashMap::new();
     if options.include_notes {
         for n in &doc.notes {
-            notes_by_line.entry(n.line).or_default().push(n.text.as_str());
+            notes_by_line
+                .entry(n.line)
+                .or_default()
+                .push(n.text.as_str());
         }
     }
 
@@ -792,7 +840,12 @@ pub fn layout_script_full(
                 let cur_page_num = body_pages.len();
                 line_to_page.entry(*line).or_insert(cur_page_num);
                 if cur_row > 0 {
-                    start_next_page(&mut body_pages, &mut cur_row, &mut pending_blank_rows, false);
+                    start_next_page(
+                        &mut body_pages,
+                        &mut cur_row,
+                        &mut pending_blank_rows,
+                        false,
+                    );
                 }
             }
             Element::Section { depth, title, line } => {
@@ -827,7 +880,12 @@ pub fn layout_script_full(
                     if cur_row > 0 {
                         pending_blank_rows = pending_blank_rows.max(1);
                     }
-                    flush_blanks(&mut body_pages, &mut cur_row, &mut pending_blank_rows, false);
+                    flush_blanks(
+                        &mut body_pages,
+                        &mut cur_row,
+                        &mut pending_blank_rows,
+                        false,
+                    );
                     if cur_row + 2 > max_rows {
                         start_next_page(
                             &mut body_pages,
@@ -903,11 +961,20 @@ pub fn layout_script_full(
                 if cur_row > 0 {
                     pending_blank_rows = pending_blank_rows.max(2);
                 }
-                flush_blanks(&mut body_pages, &mut cur_row, &mut pending_blank_rows, false);
+                flush_blanks(
+                    &mut body_pages,
+                    &mut cur_row,
+                    &mut pending_blank_rows,
+                    false,
+                );
 
                 let heading_upper = match options.script_mode {
                     ScriptMode::Comic | ScriptMode::GraphicNovel => {
-                        format!("PANEL {} — {}", auto_scene_counter, text.to_ascii_uppercase())
+                        format!(
+                            "PANEL {} — {}",
+                            auto_scene_counter,
+                            text.to_ascii_uppercase()
+                        )
                     }
                     _ => text.to_ascii_uppercase(),
                 };
@@ -955,20 +1022,28 @@ pub fn layout_script_full(
                     if idx == 0
                         && let Some(ref snum) = num_to_print
                     {
-                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                            54.0,
-                            y,
-                            "scene_number",
-                            vec![plain_span(snum, options.bold_scene_headings, false, false)],
-                            Some(*line),
-                        ));
-                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                            right_margin_x + 14.4,
-                            y,
-                            "scene_number",
-                            vec![plain_span(snum, options.bold_scene_headings, false, false)],
-                            Some(*line),
-                        ));
+                        body_pages
+                            .last_mut()
+                            .unwrap()
+                            .runs
+                            .push(PositionedRun::basic(
+                                54.0,
+                                y,
+                                "scene_number",
+                                vec![plain_span(snum, options.bold_scene_headings, false, false)],
+                                Some(*line),
+                            ));
+                        body_pages
+                            .last_mut()
+                            .unwrap()
+                            .runs
+                            .push(PositionedRun::basic(
+                                right_margin_x + 14.4,
+                                y,
+                                "scene_number",
+                                vec![plain_span(snum, options.bold_scene_headings, false, false)],
+                                Some(*line),
+                            ));
                     }
                     push_run(
                         &mut body_pages,
@@ -1144,9 +1219,19 @@ pub fn layout_script_full(
                 pending_blank_rows = 1;
             }
             Element::Transition { text, line, .. } => {
-                flush_blanks(&mut body_pages, &mut cur_row, &mut pending_blank_rows, false);
+                flush_blanks(
+                    &mut body_pages,
+                    &mut cur_row,
+                    &mut pending_blank_rows,
+                    false,
+                );
                 if cur_row + 2 > max_rows {
-                    start_next_page(&mut body_pages, &mut cur_row, &mut pending_blank_rows, false);
+                    start_next_page(
+                        &mut body_pages,
+                        &mut cur_row,
+                        &mut pending_blank_rows,
+                        false,
+                    );
                 }
                 let page_num = body_pages.len();
                 line_to_page.entry(*line).or_insert(page_num);
@@ -1232,12 +1317,7 @@ pub fn layout_script_full(
                             );
                             run.highlighted = is_hl && dl.role == "dialogue";
                             run.speaker = Some(speaker_key.clone());
-                            push_run(
-                                &mut body_pages,
-                                run,
-                                active_scene_line,
-                                &mut scene_rows_map,
-                            );
+                            push_run(&mut body_pages, run, active_scene_line, &mut scene_rows_map);
                         }
                         cur_row += step;
                     }
@@ -1272,12 +1352,7 @@ pub fn layout_script_full(
                             );
                             run.highlighted = is_hl && dl.role == "dialogue";
                             run.speaker = Some(speaker_key.clone());
-                            push_run(
-                                &mut body_pages,
-                                run,
-                                active_scene_line,
-                                &mut scene_rows_map,
-                            );
+                            push_run(&mut body_pages, run, active_scene_line, &mut scene_rows_map);
                         }
                         cur_row += step;
                     }
@@ -1420,13 +1495,17 @@ pub fn layout_script_full(
                             idx += 1;
                         }
 
-                        body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                            cx,
-                            row_y(cur_row.min(max_rows - 1)),
-                            "more",
-                            vec![plain_span("(MORE)", false, false, false)],
-                            Some(block.line),
-                        ));
+                        body_pages
+                            .last_mut()
+                            .unwrap()
+                            .runs
+                            .push(PositionedRun::basic(
+                                cx,
+                                row_y(cur_row.min(max_rows - 1)),
+                                "more",
+                                vec![plain_span("(MORE)", false, false, false)],
+                                Some(block.line),
+                            ));
 
                         start_next_page(
                             &mut body_pages,
@@ -1448,11 +1527,16 @@ pub fn layout_script_full(
                 );
                 let sp_left = left.base_name.to_ascii_uppercase();
                 let sp_right = right.base_name.to_ascii_uppercase();
-                let hl_left = highlight_target.as_ref().map(|t| sp_left == *t).unwrap_or(false);
-                let hl_right = highlight_target.as_ref().map(|t| sp_right == *t).unwrap_or(false);
+                let hl_left = highlight_target
+                    .as_ref()
+                    .map(|t| sp_left == *t)
+                    .unwrap_or(false);
+                let hl_right = highlight_target
+                    .as_ref()
+                    .map(|t| sp_right == *t)
+                    .unwrap_or(false);
 
-                let left_lines =
-                    expand_dialogue_lines(left, 158.4, 136.8, 115.2, 24, 20, 24, None);
+                let left_lines = expand_dialogue_lines(left, 158.4, 136.8, 115.2, 24, 20, 24, None);
                 let right_lines =
                     expand_dialogue_lines(right, 388.8, 367.2, 345.6, 24, 20, 24, None);
                 let pair_height = left_lines.len().max(right_lines.len());
@@ -1493,12 +1577,7 @@ pub fn layout_script_full(
                             );
                             run.highlighted = hl_left && dl.role == "dialogue";
                             run.speaker = Some(sp_left.clone());
-                            push_run(
-                                &mut body_pages,
-                                run,
-                                active_scene_line,
-                                &mut scene_rows_map,
-                            );
+                            push_run(&mut body_pages, run, active_scene_line, &mut scene_rows_map);
                         }
                     }
                     if let Some(dr) = right_lines.get(r) {
@@ -1515,12 +1594,7 @@ pub fn layout_script_full(
                             );
                             run.highlighted = hl_right && dr.role == "dialogue";
                             run.speaker = Some(sp_right.clone());
-                            push_run(
-                                &mut body_pages,
-                                run,
-                                active_scene_line,
-                                &mut scene_rows_map,
-                            );
+                            push_run(&mut body_pages, run, active_scene_line, &mut scene_rows_map);
                         }
                     }
                     cur_row += 1;
@@ -1534,7 +1608,12 @@ pub fn layout_script_full(
         {
             for ntxt in nlist {
                 let wrapped = wrap_spans(
-                    &[plain_span(&format!("[[NOTE: {}]]", ntxt), false, true, false)],
+                    &[plain_span(
+                        &format!("[[NOTE: {}]]", ntxt),
+                        false,
+                        true,
+                        false,
+                    )],
                     58,
                     2,
                 );
@@ -1547,13 +1626,17 @@ pub fn layout_script_full(
                             true,
                         );
                     }
-                    body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                        115.2,
-                        row_y(cur_row),
-                        "inline_note",
-                        w,
-                        Some(el.line()),
-                    ));
+                    body_pages
+                        .last_mut()
+                        .unwrap()
+                        .runs
+                        .push(PositionedRun::basic(
+                            115.2,
+                            row_y(cur_row),
+                            "inline_note",
+                            w,
+                            Some(el.line()),
+                        ));
                     cur_row += 1;
                 }
             }
@@ -1563,10 +1646,8 @@ pub fn layout_script_full(
     let full_body_page_count = body_pages.len();
 
     if options.changed_pages_only && !changed_set.is_empty() {
-        let filtered: Vec<LaidOutPage> = body_pages
-            .into_iter()
-            .filter(|p| p.has_revisions)
-            .collect();
+        let filtered: Vec<LaidOutPage> =
+            body_pages.into_iter().filter(|p| p.has_revisions).collect();
         if !filtered.is_empty() {
             pages.clear();
             pages.extend(filtered);
@@ -1731,7 +1812,10 @@ fn layout_prose_document(
             Element::Section { depth, title, line } => {
                 // Chapter break in Novel / Manuscript on `# Chapter` (`depth == 1`)
                 if *depth == 1
-                    && matches!(options.script_mode, ScriptMode::Novel | ScriptMode::Manuscript)
+                    && matches!(
+                        options.script_mode,
+                        ScriptMode::Novel | ScriptMode::Manuscript
+                    )
                     && cur_y > top_margin + base_sz + 4.0
                 {
                     let next_n = body_pages.len() + 1;
@@ -1740,7 +1824,11 @@ fn layout_prose_document(
                 } else if cur_y > top_margin + base_sz + 2.0 {
                     cur_y += leading * 0.8;
                 }
-                let h_sz = if *depth == 1 { base_sz + 4.0 } else { base_sz + 1.5 };
+                let h_sz = if *depth == 1 {
+                    base_sz + 4.0
+                } else {
+                    base_sz + 1.5
+                };
                 // Keep-with-next: never strand a section heading at the bottom without >=2 body lines
                 ensure_y(&mut body_pages, &mut cur_y, h_sz + leading * 2.4);
                 let pnum = body_pages.len();
@@ -1759,15 +1847,16 @@ fn layout_prose_document(
                     h_sz,
                 ) {
                     let x = if *depth == 1
-                        && matches!(options.script_mode, ScriptMode::Novel | ScriptMode::Manuscript)
-                    {
+                        && matches!(
+                            options.script_mode,
+                            ScriptMode::Novel | ScriptMode::Manuscript
+                        ) {
                         let lw = spans_width_pt(&wline, family, h_sz);
                         ((width_pt - lw) / 2.0).max(margin_x)
                     } else {
                         margin_x
                     };
-                    let mut run =
-                        PositionedRun::basic(x, cur_y, "section", wline, Some(*line));
+                    let mut run = PositionedRun::basic(x, cur_y, "section", wline, Some(*line));
                     run.font_size_pt = Some(h_sz);
                     body_pages.last_mut().unwrap().runs.push(run);
                     cur_y += h_sz + 5.0;
@@ -1789,13 +1878,17 @@ fn layout_prose_document(
                     base_sz,
                 );
                 for wline in wrapped {
-                    body_pages.last_mut().unwrap().runs.push(PositionedRun::basic(
-                        margin_x,
-                        cur_y,
-                        "scene_heading",
-                        wline,
-                        Some(*line),
-                    ));
+                    body_pages
+                        .last_mut()
+                        .unwrap()
+                        .runs
+                        .push(PositionedRun::basic(
+                            margin_x,
+                            cur_y,
+                            "scene_heading",
+                            wline,
+                            Some(*line),
+                        ));
                     cur_y += leading;
                 }
                 after_heading = true;
@@ -1858,7 +1951,9 @@ fn layout_prose_document(
                     // 1. Orphan prevention: never leave a single opening line of a >=2-line paragraph at page bottom.
                     // 2. Widow prevention: never leave a single trailing line of a >=4-line paragraph alone at next page top.
                     let fit_lines = if cur_y + leading <= bottom_limit + 0.01 {
-                        1 + (((bottom_limit - (cur_y + leading)) / leading).floor().max(0.0) as usize)
+                        1 + (((bottom_limit - (cur_y + leading)) / leading)
+                            .floor()
+                            .max(0.0) as usize)
                     } else {
                         0
                     };
@@ -2020,7 +2115,12 @@ fn build_custom_matter_pages(
     let mut cur_y = 88.0_f32;
 
     if !cp.title.trim().is_empty() {
-        let h_spans = vec![plain_span(&cp.title.to_ascii_uppercase(), true, false, true)];
+        let h_spans = vec![plain_span(
+            &cp.title.to_ascii_uppercase(),
+            true,
+            false,
+            true,
+        )];
         let hw = spans_width_pt(&h_spans, family, 14.0);
         let mut hrun = PositionedRun::basic(
             ((width_pt - hw) / 2.0).max(margin_x),
@@ -2137,7 +2237,11 @@ pub fn hyphenate_word(word: &str) -> Vec<String> {
         core_end -= 1;
     }
     let core_len = core_end.saturating_sub(lead_end);
-    if core_len < 7 || !chars[lead_end..core_end].iter().all(|c| c.is_ascii_alphabetic()) {
+    if core_len < 7
+        || !chars[lead_end..core_end]
+            .iter()
+            .all(|c| c.is_ascii_alphabetic())
+    {
         return vec![word.to_string()];
     }
 
@@ -2189,8 +2293,26 @@ pub fn hyphenate_word(word: &str) -> Vec<String> {
         let pair = [bytes[idx - 1], bytes[idx]];
         let indivisible = matches!(
             &pair,
-            b"th" | b"sh" | b"ch" | b"ph" | b"wh" | b"ck" | b"qu" | b"tr" | b"br" | b"cr"
-                | b"dr" | b"gr" | b"pr" | b"st" | b"sp" | b"pl" | b"bl" | b"cl" | b"fl" | b"gl"
+            b"th"
+                | b"sh"
+                | b"ch"
+                | b"ph"
+                | b"wh"
+                | b"ck"
+                | b"qu"
+                | b"tr"
+                | b"br"
+                | b"cr"
+                | b"dr"
+                | b"gr"
+                | b"pr"
+                | b"st"
+                | b"sp"
+                | b"pl"
+                | b"bl"
+                | b"cl"
+                | b"fl"
+                | b"gl"
         );
         if prev_has_v && next_has_v && c_left && c_right && !indivisible {
             cut_points.push(idx);
@@ -2282,9 +2404,7 @@ pub fn wrap_spans_knuth_plass(
             idx += 1;
         }
         let word_slice = &raw_styled[start..idx];
-        let uniform_style = word_slice
-            .windows(2)
-            .all(|w| w[0].1 == w[1].1);
+        let uniform_style = word_slice.windows(2).all(|w| w[0].1 == w[1].1);
 
         if allow_hyphenation && uniform_style && word_slice.len() >= 7 {
             let plain_w: String = word_slice.iter().map(|(c, _)| *c).collect();
@@ -2545,7 +2665,12 @@ fn compute_allowed_scenes(doc: &Document, options: &LayoutOptions) -> Option<Has
                 line,
                 ..
             } => {
-                flush(&mut allowed, cur_scene_line, cur_matches_num, cur_matches_char);
+                flush(
+                    &mut allowed,
+                    cur_scene_line,
+                    cur_matches_num,
+                    cur_matches_char,
+                );
                 cur_scene_num += 1;
                 cur_scene_line = Some(*line);
                 let num_str = scene_number
@@ -2577,7 +2702,12 @@ fn compute_allowed_scenes(doc: &Document, options: &LayoutOptions) -> Option<Has
             _ => {}
         }
     }
-    flush(&mut allowed, cur_scene_line, cur_matches_num, cur_matches_char);
+    flush(
+        &mut allowed,
+        cur_scene_line,
+        cur_matches_num,
+        cur_matches_char,
+    );
     Some(allowed)
 }
 
@@ -2885,8 +3015,7 @@ pub fn wrap_spans(
         }
         slice.extend_from_slice(&styled[pos..end]);
 
-        while slice.last().map(|(c, _)| *c == ' ').unwrap_or(false) && slice.len() > prefix_spaces
-        {
+        while slice.last().map(|(c, _)| *c == ' ').unwrap_or(false) && slice.len() > prefix_spaces {
             slice.pop();
         }
 
@@ -2941,9 +3070,8 @@ mod tests {
 
     #[test]
     fn paginates_long_dialogue_with_more_and_contd() {
-        let mut src = String::from(
-            "Title: TEST FILM\nAuthor: Jane Doe\n\nINT. STUDIO - DAY\n\nNARRATOR\n",
-        );
+        let mut src =
+            String::from("Title: TEST FILM\nAuthor: Jane Doe\n\nINT. STUDIO - DAY\n\nNARRATOR\n");
         for i in 0..65 {
             src.push_str(&format!(
                 "This is spoken line number {} inside a very long monologue that must cross pages cleanly.\n",
@@ -2988,10 +3116,12 @@ mod tests {
         };
         let laid = layout_script_with_changed_set(&doc, opts, &changed);
         assert!(laid.pages[0].has_revisions);
-        assert!(laid.pages[0]
-            .runs
-            .iter()
-            .any(|r| r.role == "revision_star" && r.spans[0].text == "*"));
+        assert!(
+            laid.pages[0]
+                .runs
+                .iter()
+                .any(|r| r.role == "revision_star" && r.spans[0].text == "*")
+        );
         assert!(laid.pages[0].runs.iter().any(|r| r.highlighted));
     }
 

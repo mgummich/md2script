@@ -1,9 +1,9 @@
 use crate::fountain::{
-    escape_html_or_xml, parse_fountain, parse_inline_spans, plain_text_from_fountain,
-    DialogueBlock, DialoguePart, Document, Element, TextSpan,
+    DialogueBlock, DialoguePart, Document, Element, TextSpan, escape_html_or_xml,
+    normalize_newlines, parse_fountain, parse_inline_spans, plain_text_from_fountain,
 };
-use crate::layout::{layout_script, LayoutOptions};
-use anyhow::{anyhow, Result};
+use crate::layout::{LayoutOptions, layout_script};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
@@ -132,7 +132,13 @@ pub fn export_fdx(doc: &Document) -> Result<String> {
                 writer.write_event(Event::Start(p))?;
                 writer.write_event(Event::Start(BytesStart::new("ScriptNote")))?;
                 writer.write_event(Event::Start(BytesStart::new("Paragraph")))?;
-                write_fdx_text(&mut writer, &format!("SECTION: {}", title), false, false, false)?;
+                write_fdx_text(
+                    &mut writer,
+                    &format!("SECTION: {}", title),
+                    false,
+                    false,
+                    false,
+                )?;
                 writer.write_event(Event::End(BytesEnd::new("Paragraph")))?;
                 writer.write_event(Event::End(BytesEnd::new("ScriptNote")))?;
                 writer.write_event(Event::End(BytesEnd::new("Paragraph")))?;
@@ -143,7 +149,13 @@ pub fn export_fdx(doc: &Document) -> Result<String> {
                 writer.write_event(Event::Start(p))?;
                 writer.write_event(Event::Start(BytesStart::new("ScriptNote")))?;
                 writer.write_event(Event::Start(BytesStart::new("Paragraph")))?;
-                write_fdx_text(&mut writer, &format!("SYNOPSIS: {}", text), false, false, false)?;
+                write_fdx_text(
+                    &mut writer,
+                    &format!("SYNOPSIS: {}", text),
+                    false,
+                    false,
+                    false,
+                )?;
                 writer.write_event(Event::End(BytesEnd::new("Paragraph")))?;
                 writer.write_event(Event::End(BytesEnd::new("ScriptNote")))?;
                 writer.write_event(Event::End(BytesEnd::new("Paragraph")))?;
@@ -300,7 +312,10 @@ pub fn import_fdx(xml: &str) -> Result<String> {
                         cur_para_buf.clear();
                         for attr in e.attributes().flatten() {
                             let k = attr.key.as_ref();
-                            let v = attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap_or_default().to_string();
+                            let v = attr
+                                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .unwrap_or_default()
+                                .to_string();
                             match k {
                                 "Type" => cur_para_type = v,
                                 "Number" => cur_para_number = Some(v),
@@ -318,8 +333,10 @@ pub fn import_fdx(xml: &str) -> Result<String> {
                         cur_text_style.clear();
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "Style" {
-                                cur_text_style =
-                                    attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap_or_default().to_string();
+                                cur_text_style = attr
+                                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                    .unwrap_or_default()
+                                    .to_string();
                             }
                         }
                     }
@@ -347,119 +364,116 @@ pub fn import_fdx(xml: &str) -> Result<String> {
                     }
                 }
             }
-            Ok(Event::End(ref e)) => {
-                match e.name().as_ref() {
-                    "TitlePage" => in_title_page = false,
-                    "DualDialogue" => in_dual = false,
-                    "Text" => in_text_tag = false,
-                    "ScriptNote" => {
-                        in_script_note = false;
-                        let note_trim = cur_note_buf.trim();
-                        if let Some(sec) = note_trim.strip_prefix("SECTION:") {
-                            body_blocks.push(("Section".into(), format!("# {}", sec.trim())));
-                        } else if let Some(syn) = note_trim.strip_prefix("SYNOPSIS:") {
-                            body_blocks.push(("Synopsis".into(), format!("= {}", syn.trim())));
-                        } else if !note_trim.is_empty() {
-                            cur_para_buf.push_str(&format!(" [[{}]]", note_trim));
-                        }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "TitlePage" => in_title_page = false,
+                "DualDialogue" => in_dual = false,
+                "Text" => in_text_tag = false,
+                "ScriptNote" => {
+                    in_script_note = false;
+                    let note_trim = cur_note_buf.trim();
+                    if let Some(sec) = note_trim.strip_prefix("SECTION:") {
+                        body_blocks.push(("Section".into(), format!("# {}", sec.trim())));
+                    } else if let Some(syn) = note_trim.strip_prefix("SYNOPSIS:") {
+                        body_blocks.push(("Synopsis".into(), format!("= {}", syn.trim())));
+                    } else if !note_trim.is_empty() {
+                        cur_para_buf.push_str(&format!(" [[{}]]", note_trim));
                     }
-                    "Paragraph" if !in_script_note => {
-                        if cur_starts_page {
-                            body_blocks.push(("PageBreak".into(), "===".into()));
-                        }
-                        let text = cur_para_buf.trim().to_string();
-                        if in_title_page {
-                            if !text.is_empty() {
-                                let key = cur_para_label.take().unwrap_or_else(|| {
-                                    match title_entries.len() {
-                                        0 => "Title".into(),
-                                        1 => "Credit".into(),
-                                        2 => "Author".into(),
-                                        _ => "Notes".into(),
-                                    }
-                                });
-                                title_entries.push((key, text));
-                            }
-                        } else if !text.is_empty() {
-                            match cur_para_type.as_str() {
-                                "Scene Heading" => {
-                                    let upper = text.to_ascii_uppercase();
-                                    let needs_dot = !(upper.starts_with("INT.")
-                                        || upper.starts_with("EXT.")
-                                        || upper.starts_with("INT/EXT")
-                                        || upper.starts_with("INT./EXT")
-                                        || upper.starts_with("I/E")
-                                        || upper.starts_with("EST."));
-                                    let mut line = if needs_dot {
-                                        format!(".{}", text)
-                                    } else {
-                                        text
-                                    };
-                                    if let Some(ref n) = cur_para_number
-                                        && !n.is_empty()
-                                    {
-                                        line.push_str(&format!(" #{}#", n));
-                                    }
-                                    body_blocks.push(("Scene Heading".into(), line));
-                                }
-                                "Character" => {
-                                    if in_dual {
-                                        dual_char_count += 1;
-                                    }
-                                    let has_lower = text
-                                        .split('(')
-                                        .next()
-                                        .unwrap_or("")
-                                        .chars()
-                                        .any(|c| c.is_lowercase());
-                                    let mut cue = if has_lower && !text.starts_with('@') {
-                                        format!("@{}", text)
-                                    } else {
-                                        text
-                                    };
-                                    if in_dual && dual_char_count >= 2 {
-                                        cue.push_str(" ^");
-                                    }
-                                    body_blocks.push(("Character".into(), cue));
-                                }
-                                "Parenthetical" => {
-                                    let p = if text.starts_with('(') {
-                                        text
-                                    } else {
-                                        format!("({})", text)
-                                    };
-                                    body_blocks.push(("Parenthetical".into(), p));
-                                }
-                                "Dialogue" => {
-                                    body_blocks.push(("Dialogue".into(), text));
-                                }
-                                "Transition" => {
-                                    let line = if text.ends_with("TO:")
-                                        && !text.chars().any(|c| c.is_lowercase())
-                                    {
-                                        text
-                                    } else {
-                                        format!("> {}", text)
-                                    };
-                                    body_blocks.push(("Transition".into(), line));
-                                }
-                                "Lyrics" => {
-                                    body_blocks.push(("Lyrics".into(), format!("~{}", text)));
-                                }
-                                _ => {
-                                    if cur_para_align.eq_ignore_ascii_case("Center") {
-                                        body_blocks
-                                            .push(("Centered".into(), format!("> {} <", text)));
-                                    } else {
-                                        body_blocks.push(("Action".into(), text));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-            }
+                "Paragraph" if !in_script_note => {
+                    if cur_starts_page {
+                        body_blocks.push(("PageBreak".into(), "===".into()));
+                    }
+                    let text = cur_para_buf.trim().to_string();
+                    if in_title_page {
+                        if !text.is_empty() {
+                            let key = cur_para_label.take().unwrap_or_else(|| match title_entries
+                                .len()
+                            {
+                                0 => "Title".into(),
+                                1 => "Credit".into(),
+                                2 => "Author".into(),
+                                _ => "Notes".into(),
+                            });
+                            title_entries.push((key, text));
+                        }
+                    } else if !text.is_empty() {
+                        match cur_para_type.as_str() {
+                            "Scene Heading" => {
+                                let upper = text.to_ascii_uppercase();
+                                let needs_dot = !(upper.starts_with("INT.")
+                                    || upper.starts_with("EXT.")
+                                    || upper.starts_with("INT/EXT")
+                                    || upper.starts_with("INT./EXT")
+                                    || upper.starts_with("I/E")
+                                    || upper.starts_with("EST."));
+                                let mut line = if needs_dot {
+                                    format!(".{}", text)
+                                } else {
+                                    text
+                                };
+                                if let Some(ref n) = cur_para_number
+                                    && !n.is_empty()
+                                {
+                                    line.push_str(&format!(" #{}#", n));
+                                }
+                                body_blocks.push(("Scene Heading".into(), line));
+                            }
+                            "Character" => {
+                                if in_dual {
+                                    dual_char_count += 1;
+                                }
+                                let has_lower = text
+                                    .split('(')
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .any(|c| c.is_lowercase());
+                                let mut cue = if has_lower && !text.starts_with('@') {
+                                    format!("@{}", text)
+                                } else {
+                                    text
+                                };
+                                if in_dual && dual_char_count >= 2 {
+                                    cue.push_str(" ^");
+                                }
+                                body_blocks.push(("Character".into(), cue));
+                            }
+                            "Parenthetical" => {
+                                let p = if text.starts_with('(') {
+                                    text
+                                } else {
+                                    format!("({})", text)
+                                };
+                                body_blocks.push(("Parenthetical".into(), p));
+                            }
+                            "Dialogue" => {
+                                body_blocks.push(("Dialogue".into(), text));
+                            }
+                            "Transition" => {
+                                let line = if text.ends_with("TO:")
+                                    && !text.chars().any(|c| c.is_lowercase())
+                                {
+                                    text
+                                } else {
+                                    format!("> {}", text)
+                                };
+                                body_blocks.push(("Transition".into(), line));
+                            }
+                            "Lyrics" => {
+                                body_blocks.push(("Lyrics".into(), format!("~{}", text)));
+                            }
+                            _ => {
+                                if cur_para_align.eq_ignore_ascii_case("Center") {
+                                    body_blocks.push(("Centered".into(), format!("> {} <", text)));
+                                } else {
+                                    body_blocks.push(("Action".into(), text));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             Err(e) => return Err(anyhow!("Invalid FDX XML: {}", e)),
             _ => {}
@@ -596,14 +610,20 @@ fn import_osf_or_astx_xml(xml: &str) -> Result<String> {
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref().to_ascii_lowercase();
                         if matches!(k.as_str(), "element" | "type" | "style" | "basestyle") {
-                            cur_style = attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap_or_default().to_string();
+                            cur_style = attr
+                                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .unwrap_or_default()
+                                .to_string();
                         }
                     }
                 } else if tag == "style" && in_para {
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref().to_ascii_lowercase();
                         if k == "basestyle" || k == "name" {
-                            cur_style = attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap_or_default().to_string();
+                            cur_style = attr
+                                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .unwrap_or_default()
+                                .to_string();
                         }
                     }
                 }
@@ -676,11 +696,12 @@ fn push_mapped_block(blocks: &mut Vec<(String, String)>, raw_style: &str, text: 
     let st = raw_style.to_ascii_lowercase();
     if st.contains("scene") || st.contains("slug") {
         let upper = text.to_ascii_uppercase();
-        let line = if upper.starts_with("INT") || upper.starts_with("EXT") || upper.starts_with("I/E") {
-            upper
-        } else {
-            format!(".{}", upper)
-        };
+        let line =
+            if upper.starts_with("INT") || upper.starts_with("EXT") || upper.starts_with("I/E") {
+                upper
+            } else {
+                format!(".{}", upper)
+            };
         blocks.push(("Scene Heading".into(), line));
     } else if st.contains("char") {
         blocks.push(("Character".into(), text.to_ascii_uppercase()));
@@ -707,7 +728,7 @@ fn push_mapped_block(blocks: &mut Vec<(String, String)>, raw_style: &str, text: 
 
 /// Heuristic importer for indented / plain-text screenplays (`.txt`).
 pub fn import_plain_text(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_newlines(raw);
     let mut blocks: Vec<(String, String)> = Vec::new();
     for line in normalized.lines() {
         let trimmed = line.trim();
@@ -877,7 +898,10 @@ fn write_rtf_dialogue(rtf: &mut String, d: &DialogueBlock) {
     for part in &d.parts {
         match part {
             DialoguePart::Parenthetical { text, .. } => {
-                rtf.push_str(&format!("\\pard\\li2304\\ri2000 {}\\par\n", rtf_escape(text)));
+                rtf.push_str(&format!(
+                    "\\pard\\li2304\\ri2000 {}\\par\n",
+                    rtf_escape(text)
+                ));
             }
             DialoguePart::Speech { spans, .. } => {
                 rtf.push_str("\\pard\\li1440\\ri1440 ");
@@ -1220,7 +1244,10 @@ h1, h2, h3 { font-family: Helvetica, Arial, sans-serif; page-break-after: avoid;
 }
 
 fn write_epub_dialogue(out: &mut String, d: &DialogueBlock) {
-    out.push_str(&format!(r#"<p class="char">{}</p>"#, escape_xml(&d.character)));
+    out.push_str(&format!(
+        r#"<p class="char">{}</p>"#,
+        escape_xml(&d.character)
+    ));
     for p in &d.parts {
         match p {
             DialoguePart::Parenthetical { text, .. } => {
