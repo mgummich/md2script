@@ -5,6 +5,7 @@ edition = "2024"
 description = "Self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, analytics engine, and ISO PDF 1.4 / EPUB 3 / DOCX publisher"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/mgummich/md2script"
 keywords = ["screenplay", "fountain", "markdown", "pdf", "screenwriting"]
 categories = ["command-line-utilities", "text-processing", "web-programming"]
 

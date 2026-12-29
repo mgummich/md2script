@@ -1,5 +1,7 @@
 site_name: md2script
 site_description: Open-source, self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, dramaturgy analytics engine, and pure-Rust ISO PDF 1.4 / EPUB 3 / DOCX publisher.
+repo_name: mgummich/md2script
+repo_url: https://github.com/mgummich/md2script
 docs_dir: docs
 site_dir: site
 

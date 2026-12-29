@@ -9,7 +9,7 @@ You can run **md2script** either as a self-hosted web studio (`md2script serve`)
 === "Docker Compose (Recommended for Self-Hosting)"
 
     ```bash
-    git clone https://github.com/morenogummich/md2script.git
+    git clone https://github.com/mgummich/md2script.git
     cd md2script
     docker compose up -d --build
     ```
@@ -21,7 +21,7 @@ You can run **md2script** either as a self-hosted web studio (`md2script serve`)
     Requires **Rust 1.85+** (Edition 2024). Bundled SQLite compiles automatically via `cc` with zero external database installation.
 
     ```bash
-    git clone https://github.com/morenogummich/md2script.git
+    git clone https://github.com/mgummich/md2script.git
     cd md2script
 
     # Launch the studio on http://127.0.0.1:3000
