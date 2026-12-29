@@ -11,7 +11,7 @@ ENV CARGO_PROFILE_RELEASE_LTO=true \
     CARGO_PROFILE_RELEASE_PANIC=abort
 RUN cargo build --release --locked --bin md2script
 
-FROM alpine:3.20
+FROM alpine:3.25
 RUN apk add --no-cache git ca-certificates \
     && rm -rf /sbin/apk /etc/apk /lib/apk /usr/share/apk /var/cache/apk \
     && addgroup -S md2script \
