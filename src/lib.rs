@@ -1,21 +1,17 @@
-pub mod analytics;
-pub mod crdt;
-pub mod fountain;
-pub mod layout;
-pub mod lookup;
-pub mod names;
-pub mod pdf;
-pub mod templates;
-pub mod ttf_img;
-pub mod wasm_api;
+pub mod collab;
+pub mod craft;
+pub mod parser;
+pub mod rendering;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod interop;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod melter;
+pub mod studio;
+
+// Backward-compatible public crate module aliases.
+pub use collab::{crdt, wasm_api};
+pub use craft::{analytics, lookup, names};
+pub use parser::{fountain, templates};
+pub use rendering::{layout, pdf, ttf_img};
 #[cfg(not(target_arch = "wasm32"))]
-pub mod server;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod store;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod workspace;
+pub use studio::{server, store, workspace};

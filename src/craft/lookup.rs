@@ -705,19 +705,35 @@ const FALLBACK_RHYME_WORDS: &[&str] = &[
     "fought", "ought", "sought", "taught", "walk", "chalk", "stalk", "talk",
 ];
 
-static WORDLIST: OnceLock<Vec<String>> = OnceLock::new();
+struct LexiconIndex {
+    words: Vec<String>,
+    rhyme_buckets: HashMap<String, Vec<u32>>,
+    headwords: HashMap<&'static str, usize>,
+    reverse_syns: HashMap<String, Vec<usize>>,
+}
 
-fn dictionary_words() -> &'static [String] {
-    WORDLIST.get_or_init(|| {
+static LEXICON: OnceLock<LexiconIndex> = OnceLock::new();
+
+fn lexicon_index() -> &'static LexiconIndex {
+    LEXICON.get_or_init(|| {
         let mut set: HashSet<String> = FALLBACK_RHYME_WORDS
             .iter()
             .map(|w| w.to_ascii_lowercase())
             .collect();
-        for e in THESAURUS {
+        let mut headwords = HashMap::with_capacity(THESAURUS.len());
+        let mut reverse_syns: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, e) in THESAURUS.iter().enumerate() {
+            headwords.insert(e.word, idx);
             set.insert(e.word.to_ascii_lowercase());
             for &s in e.syns {
+                let lower_syn = s.to_ascii_lowercase();
                 if !s.contains(' ') && !s.contains('-') {
-                    set.insert(s.to_ascii_lowercase());
+                    set.insert(lower_syn.clone());
+                }
+                let list = reverse_syns.entry(lower_syn).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
                 }
             }
             for &a in e.ants {
@@ -726,20 +742,50 @@ fn dictionary_words() -> &'static [String] {
                 }
             }
         }
+
+        #[cfg(not(target_arch = "wasm32"))]
         for sys_path in ["/usr/share/dict/words", "/usr/dict/words"] {
             if let Ok(raw) = std::fs::read_to_string(sys_path) {
                 for line in raw.lines() {
                     let w = line.trim();
-                    if (3..=14).contains(&w.len()) && w.chars().all(|c| c.is_ascii_lowercase()) {
+                    if (3..=14).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase()) {
                         set.insert(w.to_string());
                     }
                 }
                 break;
             }
         }
-        let mut vec: Vec<String> = set.into_iter().collect();
-        vec.sort();
-        vec
+
+        let mut words: Vec<String> = set.into_iter().collect();
+        words.sort_unstable();
+
+        let core_set: HashSet<&str> = FALLBACK_RHYME_WORDS.iter().copied().collect();
+        let mut rhyme_buckets: HashMap<String, Vec<u32>> = HashMap::with_capacity(2048);
+        for (idx, w) in words.iter().enumerate() {
+            let sig = g2p_rhyme_signature(w);
+            if !sig.is_empty() {
+                rhyme_buckets.entry(sig).or_default().push(idx as u32);
+            }
+        }
+        for bucket in rhyme_buckets.values_mut() {
+            bucket.sort_by(|&ia, &ib| {
+                let a = words[ia as usize].as_str();
+                let b = words[ib as usize].as_str();
+                let a_not_core = !core_set.contains(a);
+                let b_not_core = !core_set.contains(b);
+                a_not_core
+                    .cmp(&b_not_core)
+                    .then_with(|| a.len().cmp(&b.len()))
+                    .then_with(|| a.cmp(b))
+            });
+        }
+
+        LexiconIndex {
+            words,
+            rhyme_buckets,
+            headwords,
+            reverse_syns,
+        }
     })
 }
 
@@ -761,74 +807,76 @@ pub fn lookup_word(raw_query: &str) -> LookupResponse {
         };
     }
 
+    let lex = lexicon_index();
     let mut pos = classify_pos_word(&q).to_string();
     let mut definition = None;
     let mut synonyms: Vec<String> = Vec::new();
     let mut antonyms: Vec<String> = Vec::new();
 
-    if let Some(entry) = THESAURUS.iter().find(|e| e.word == q) {
+    if let Some(&entry_idx) = lex.headwords.get(q.as_str()) {
+        let entry = &THESAURUS[entry_idx];
         pos = entry.pos.to_string();
         definition = Some(entry.def.to_string());
         synonyms.extend(entry.syns.iter().map(|s| s.to_ascii_lowercase()));
         antonyms.extend(entry.ants.iter().map(|a| a.to_ascii_lowercase()));
-    } else {
-        for entry in THESAURUS {
-            if entry.syns.iter().any(|s| s.eq_ignore_ascii_case(&q)) {
-                pos = entry.pos.to_string();
-                if definition.is_none() {
-                    definition = Some(format!("Related to '{}': {}", entry.word, entry.def));
+    } else if let Some(indices) = lex.reverse_syns.get(&q) {
+        for &entry_idx in indices {
+            let entry = &THESAURUS[entry_idx];
+            pos = entry.pos.to_string();
+            if definition.is_none() {
+                definition = Some(format!("Related to '{}': {}", entry.word, entry.def));
+            }
+            let head = entry.word.to_string();
+            if !synonyms.contains(&head) {
+                synonyms.push(head);
+            }
+            for &s in entry.syns {
+                let sl = s.to_ascii_lowercase();
+                if sl != q && !synonyms.contains(&sl) {
+                    synonyms.push(sl);
                 }
-                if !synonyms.contains(&entry.word.to_string()) {
-                    synonyms.push(entry.word.to_string());
-                }
-                for &s in entry.syns {
-                    let sl = s.to_ascii_lowercase();
-                    if sl != q && !synonyms.contains(&sl) {
-                        synonyms.push(sl);
-                    }
-                }
-                for &a in entry.ants {
-                    let al = a.to_ascii_lowercase();
-                    if !antonyms.contains(&al) {
-                        antonyms.push(al);
-                    }
+            }
+            for &a in entry.ants {
+                let al = a.to_ascii_lowercase();
+                if !antonyms.contains(&al) {
+                    antonyms.push(al);
                 }
             }
         }
     }
 
-    let dict = dictionary_words();
-    let target_sig = g2p_rhyme_signature(&q);
-    let mut rhymes = Vec::new();
     let mut completions = Vec::new();
-
-    let core_set: HashSet<&str> = FALLBACK_RHYME_WORDS.iter().copied().collect();
-    for w in dict {
-        if w == &q {
-            continue;
+    let start_idx = lex.words.partition_point(|w| w.as_str() < q.as_str());
+    for w in &lex.words[start_idx..] {
+        if !w.starts_with(&q) {
+            break;
         }
-        if completions.len() < 16 && w.starts_with(&q) {
+        if w != &q {
             completions.push(w.clone());
-        }
-        if !target_sig.is_empty()
-            && !(w.ends_with(&q) && w.len() > q.len() + 2)
-            && g2p_rhyme_signature(w) == target_sig
-        {
-            rhymes.push(w.clone());
+            if completions.len() >= 16 {
+                break;
+            }
         }
     }
 
-    rhymes.sort_by(|a, b| {
-        let a_core = !core_set.contains(a.as_str());
-        let b_core = !core_set.contains(b.as_str());
-        a_core
-            .cmp(&b_core)
-            .then_with(|| a.len().cmp(&b.len()))
-            .then_with(|| a.cmp(b))
-    });
-    rhymes.truncate(36);
+    let target_sig = g2p_rhyme_signature(&q);
+    let mut rhymes = Vec::new();
+    if !target_sig.is_empty()
+        && let Some(bucket) = lex.rhyme_buckets.get(&target_sig)
+    {
+        for &w_idx in bucket {
+            let w = &lex.words[w_idx as usize];
+            if w == &q || (w.ends_with(&q) && w.len() > q.len() + 2) {
+                continue;
+            }
+            rhymes.push(w.clone());
+            if rhymes.len() >= 36 {
+                break;
+            }
+        }
+    }
 
-    if definition.is_none() && dict.binary_search(&q).is_ok() {
+    if definition.is_none() && lex.words.binary_search(&q).is_ok() {
         definition = Some(format!("English {} ('{}').", pos, q));
     }
 
@@ -867,22 +915,11 @@ pub fn g2p_rhyme_signature(word: &str) -> String {
         "bough" | "plough" | "plow" | "brow" | "cow" | "how" | "now" | "prow" | "scow" | "sow"
         | "vow" | "wow" | "allow" | "endow" => return "OW".into(),
         "cough" | "trough" | "off" | "scoff" => return "AWF".into(),
-        "break" | "steak" | "great" => {
-            return "AYK_OR_AYT".replace("_OR_AYT", if w == "great" { "T" } else { "K" });
-        }
-        "dead" | "head" | "bread" | "breath" | "dread" | "lead" | "plead" if w != "plead" => {
-            if w == "breath" {
-                return "ETH".into();
-            }
-            if w != "lead" {
-                return "ED".into();
-            }
-        }
-        "said" | "bread" | "dread" | "head" | "dead" | "spread" | "thread" | "tread" | "stead"
-        | "sweat" | "threat" => {
-            if w.ends_with('t') {
-                return "ET".into();
-            }
+        "break" | "steak" => return "AYK".into(),
+        "great" => return "AYT".into(),
+        "breath" => return "ETH".into(),
+        "sweat" | "threat" => return "ET".into(),
+        "said" | "bread" | "dread" | "head" | "dead" | "spread" | "thread" | "tread" | "stead" => {
             return "ED".into();
         }
         "blood" | "flood" | "mud" | "bud" | "cud" | "dud" | "spud" | "stud" | "thud" => {
@@ -891,8 +928,7 @@ pub fn g2p_rhyme_signature(word: &str) -> String {
         "love" | "dove" | "glove" | "shove" | "above" => return "UV".into(),
         "done" | "none" | "one" | "son" | "ton" | "won" | "begun" | "fun" | "gun" | "outdone"
         | "pun" | "run" | "shun" | "spun" | "stun" | "sun" | "undone" => return "UN".into(),
-        "war" | "warm" | "warn" if w == "war" => return "OR".into(),
-        "four" | "pour" | "soar" | "roar" | "boar" | "oar" | "door" | "floor" => {
+        "war" | "four" | "pour" | "soar" | "roar" | "boar" | "oar" | "door" | "floor" => {
             return "OR".into();
         }
         "choir" | "higher" | "liar" | "prior" | "friar" | "briar" | "buyer" | "flyer" => {
@@ -1046,12 +1082,45 @@ pub fn g2p_rhyme_signature(word: &str) -> String {
                 _ => "",
             };
             if !long_v.is_empty() {
-                return format!("{}{}", long_v, normalize_coda(&c.to_string()));
+                let mut c_buf = [0u8; 4];
+                let c_str = c.encode_utf8(&mut c_buf);
+                return format!("{}{}", long_v, normalize_coda(c_str));
             }
         }
     }
 
     // 4. General vowel nucleus + normalized consonant coda extraction
+    if w.is_ascii() {
+        let bytes = w.as_bytes();
+        let end_limit = if bytes.len() > 3 && bytes[bytes.len() - 1] == b'e' {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        let mut v_pos = None;
+        for i in (0..end_limit).rev() {
+            if is_vowel_char(bytes[i] as char) {
+                v_pos = Some(i);
+                if i > 0 && is_vowel_char(bytes[i - 1] as char) {
+                    v_pos = Some(i - 1);
+                }
+                break;
+            }
+        }
+        return match v_pos {
+            Some(idx) => {
+                let mut v_end = idx + 1;
+                while v_end < end_limit && is_vowel_char(bytes[v_end] as char) {
+                    v_end += 1;
+                }
+                let nucleus = w[idx..v_end].to_ascii_uppercase();
+                let coda = normalize_coda(&w[v_end..end_limit]);
+                format!("{}{}", nucleus, coda)
+            }
+            None => w.to_ascii_uppercase(),
+        };
+    }
+
     let chars: Vec<char> = w.chars().collect();
     let end_limit = if chars.len() > 3 && *chars.last().unwrap() == 'e' {
         chars.len() - 1

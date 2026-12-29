@@ -27,7 +27,7 @@ fn celtx_regexes() -> &'static (Regex, Regex) {
 pub fn import_any_to_fountain(filename: &str, bytes: &[u8]) -> Result<String> {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".pdf") {
-        return crate::melter::melt_pdf_to_fountain(bytes);
+        return super::melter::melt_pdf_to_fountain(bytes);
     }
     if lower.ends_with(".fdx") {
         let xml = String::from_utf8_lossy(bytes);

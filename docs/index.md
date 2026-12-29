@@ -51,13 +51,58 @@ flowchart LR
 
 ---
 
-## Documentation Map
+## Documentation Map (Diátaxis)
 
-- **[Getting Started](getting-started.md)** — Install from source or Docker, launch the web studio on `http://127.0.0.1:3000`, and export your first shooting script.
-- **[Fountain 1.1 & Markdown Syntax](fountain-syntax.md)** — Complete syntax guide including title pages, forced elements, dual dialogue, corkboard tags, boneyard comments, and embedded images.
-- **[Studio Workspace & Views](studio-guide.md)** — Tour every studio panel, writing tool, offline WASM mode, and keyboard shortcut.
-- **[Publishing Formats & Production](publishing-and-production.md)** — Master the 14 layout modes, TrueType Unicode subsetting, locked `A`-pages, revision colors, actor sides, and PDF Melter.
-- **[CLI Reference](cli-reference.md)** — Automate exports, PDF melting, AD breakdown reports, and JSON AST inspections from terminals or CI pipelines.
-- **[Self-Hosting & Security](self-hosting.md)** — Deploy behind Caddy/Nginx TLS, configure Argon2id accounts & share links, and back up `.workspace/studio.db`.
-- **[Architecture & Internals](architecture.md)** — Deep dive into the Rust/WASM module split, Knuth-Plass layout, PDF 1.4 binary subsetting, and RGA CRDT WAL recovery.
-- **[REST, WebSocket & Plugin API](api-and-plugins.md)** — Integrate against the HTTP endpoints, real-time CRDT WebSocket protocol, and `window.Md2ScriptPlugins` JavaScript SDK.
+<div class="grid cards" markdown>
+
+-   :material-rocket-launch:{ .lg .middle } **Getting Started**
+
+    ---
+
+    Launch via Docker Compose or Cargo, rebuild the offline `engine.wasm` bundle, and export your first shooting script in 5 minutes.
+
+    [:octicons-arrow-right-24: Tutorial](tutorials/getting-started.md)
+
+-   :material-movie-open-edit:{ .lg .middle } **Studio Workspace & Views**
+
+    ---
+
+    Master Split/Overview/Corkboard/Timeline/Analytics views, POS grammar highlighting, `/Lookup` lexicon & rhymes, and shortcuts.
+
+    [:octicons-arrow-right-24: Studio Guide](guides/studio-workspace.md)
+
+-   :material-book-open-page-variant:{ .lg .middle } **14 Publishing Formats & Production**
+
+    ---
+
+    Typeset scripts and books with Knuth-Plass breaking, binary TTF subsetting, locked `A`-pages, WGA revision colors, Actor Sides, and PDF Melter.
+
+    [:octicons-arrow-right-24: Production Guide](guides/publishing-and-production.md)
+
+-   :material-shield-lock:{ .lg .middle } **Self-Hosting & Security**
+
+    ---
+
+    Deploy behind Caddy/Nginx TLS + WebSockets, configure Argon2id RBAC (`admin`/`editor`/`viewer`), `/share/{token}` links, and hot SQLite backups.
+
+    [:octicons-arrow-right-24: Self-Hosting Guide](guides/self-hosting.md)
+
+-   :material-puzzle:{ .lg .middle } **Plugins & Troubleshooting**
+
+    ---
+
+    Author custom browser plugins with `window.Md2ScriptPlugins` and resolve WASM, container font, or reverse-proxy issues.
+
+    [:octicons-arrow-right-24: Writing Plugins](guides/writing-plugins.md) · [:octicons-arrow-right-24: Troubleshooting](guides/troubleshooting.md)
+
+-   :material-code-braces:{ .lg .middle } **Reference & Internals**
+
+    ---
+
+    Complete Fountain 1.1 specification, CLI flags, HTTP/WebSocket CRDT API, WAL SQLite ER schema, and dual Rust/WASM architecture.
+
+    [:octicons-arrow-right-24: Fountain 1.1](reference/fountain-syntax.md) · [:octicons-arrow-right-24: CLI](reference/cli.md) · [:octicons-arrow-right-24: API](reference/api-and-plugins.md) · [:octicons-arrow-right-24: SQLite Schema](reference/configuration-and-storage.md) · [:octicons-arrow-right-24: Architecture](explanation/architecture.md)
+
+</div>
+
+Also available: **[ADR-0001: Current Architecture](adr/0001-current-architecture.md)** and **[LLM Context Index (`llms.txt`)](llms.txt)**.

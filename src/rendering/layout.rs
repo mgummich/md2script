@@ -654,11 +654,12 @@ pub fn layout_script_full(
         }
     };
 
-    let mut pending_anchors: Vec<(usize, usize)> = if options.lock_pages {
+    let pending_anchors: Vec<(usize, usize)> = if options.lock_pages {
         locked_anchors.iter().map(|(&ln, &pg)| (ln, pg)).collect()
     } else {
         Vec::new()
     };
+    let mut anchor_cursor = 0usize;
 
     body_pages.push(make_body_page(1, 0));
     let mut cur_row: usize = 0;
@@ -669,6 +670,7 @@ pub fn layout_script_full(
     let mut current_scene_allowed = allowed_scene_lines.is_none();
 
     let row_y = |row: usize| -> f32 { top_margin_pt + (row as f32 + 0.82) * LINE_HEIGHT_PT };
+    let last_starred = std::cell::Cell::new((0usize, -1000.0_f32));
 
     let push_run = |body_pages: &mut Vec<LaidOutPage>,
                     mut run: PositionedRun,
@@ -683,14 +685,14 @@ pub fn layout_script_full(
             .unwrap_or(false);
         run.revised = is_rev;
         let y = run.y_pt;
+        let page_idx = body_pages.len();
         let page = body_pages.last_mut().unwrap();
         if is_rev {
             page.has_revisions = true;
-            let already_starred = page
-                .runs
-                .iter()
-                .any(|r| r.role == "revision_star" && (r.y_pt - y).abs() < 1.0);
+            let (prev_page_idx, prev_y) = last_starred.get();
+            let already_starred = prev_page_idx == page_idx && (prev_y - y).abs() < 1.0;
             if !already_starred {
+                last_starred.set((page_idx, y));
                 let mut star = PositionedRun::basic(
                     star_x,
                     y,
@@ -793,10 +795,10 @@ pub fn layout_script_full(
             return;
         }
         let mut jump_to_locked_page = None;
-        while let Some(&(anchor_ln, locked_pg)) = pending_anchors.first() {
+        while let Some(&(anchor_ln, locked_pg)) = pending_anchors.get(anchor_cursor) {
             if line_no >= anchor_ln {
                 jump_to_locked_page = Some(locked_pg);
-                pending_anchors.remove(0);
+                anchor_cursor += 1;
             } else {
                 break;
             }
@@ -2361,14 +2363,16 @@ pub fn wrap_spans_knuth_plass(
     font_size_pt: f32,
     allow_hyphenation: bool,
 ) -> Vec<Vec<TextSpan>> {
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     struct KpChunk {
-        chars: Vec<(char, CharStyle)>,
+        start: usize,
+        end: usize,
         width_pt: f32,
         hyphen_after: bool, // true if breaking after this chunk requires inserting '-'
     }
 
-    let mut raw_styled: Vec<(char, CharStyle)> = Vec::new();
+    let est_chars: usize = spans.iter().map(|s| s.text.len()).sum();
+    let mut raw_styled: Vec<(char, CharStyle)> = Vec::with_capacity(est_chars);
     for s in spans {
         let st = CharStyle {
             bold: s.bold,
@@ -2390,7 +2394,8 @@ pub fn wrap_spans_knuth_plass(
     let hyphen_w = char_w('-', false);
 
     // Split into whitespace-delimited words, then optionally split words into syllable KpChunks
-    let mut chunks: Vec<KpChunk> = Vec::new();
+    // backed by zero-copy index ranges into `raw_styled`.
+    let mut chunks: Vec<KpChunk> = Vec::with_capacity((est_chars / 5).max(8));
     let mut idx = 0usize;
     while idx < raw_styled.len() {
         while idx < raw_styled.len() && raw_styled[idx].0 == ' ' {
@@ -2410,15 +2415,21 @@ pub fn wrap_spans_knuth_plass(
             let plain_w: String = word_slice.iter().map(|(c, _)| *c).collect();
             let syllables = hyphenate_word(&plain_w);
             if syllables.len() > 1 {
-                let st = word_slice[0].1;
+                let mut cur_off = start;
                 for (s_i, syl) in syllables.iter().enumerate() {
-                    let sc: Vec<(char, CharStyle)> = syl.chars().map(|c| (c, st)).collect();
-                    let w: f32 = sc.iter().map(|(c, s)| char_w(*c, s.bold)).sum();
+                    let syl_len = syl.chars().count();
+                    let syl_end = cur_off + syl_len;
+                    let w: f32 = raw_styled[cur_off..syl_end]
+                        .iter()
+                        .map(|(c, s)| char_w(*c, s.bold))
+                        .sum();
                     chunks.push(KpChunk {
-                        chars: sc,
+                        start: cur_off,
+                        end: syl_end,
                         width_pt: w,
                         hyphen_after: s_i + 1 < syllables.len(),
                     });
+                    cur_off = syl_end;
                 }
                 continue;
             }
@@ -2426,7 +2437,8 @@ pub fn wrap_spans_knuth_plass(
 
         let w: f32 = word_slice.iter().map(|(c, s)| char_w(*c, s.bold)).sum();
         chunks.push(KpChunk {
-            chars: word_slice.to_vec(),
+            start,
+            end: idx,
             width_pt: w,
             hyphen_after: false,
         });
@@ -2512,33 +2524,29 @@ pub fn wrap_spans_knuth_plass(
     ranges.reverse();
 
     let mut out_lines = Vec::with_capacity(ranges.len());
+    let mut line_chars: Vec<(char, CharStyle)> = Vec::with_capacity(96);
+    let default_style = CharStyle {
+        bold: false,
+        italic: false,
+        underline: false,
+    };
     for (s, e) in ranges {
-        let mut line_chars: Vec<(char, CharStyle)> = Vec::new();
+        line_chars.clear();
         for k in s..e {
             if k > s && !chunks[k - 1].hyphen_after {
-                let sp_style = chunks[k - 1]
-                    .chars
+                let sp_style = raw_styled[chunks[k - 1].start..chunks[k - 1].end]
                     .last()
                     .map(|(_, st)| *st)
-                    .unwrap_or(CharStyle {
-                        bold: false,
-                        italic: false,
-                        underline: false,
-                    });
+                    .unwrap_or(default_style);
                 line_chars.push((' ', sp_style));
             }
-            line_chars.extend_from_slice(&chunks[k].chars);
+            line_chars.extend_from_slice(&raw_styled[chunks[k].start..chunks[k].end]);
         }
         if chunks[e - 1].hyphen_after && e < n {
-            let hy_style = chunks[e - 1]
-                .chars
+            let hy_style = raw_styled[chunks[e - 1].start..chunks[e - 1].end]
                 .last()
                 .map(|(_, st)| *st)
-                .unwrap_or(CharStyle {
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                });
+                .unwrap_or(default_style);
             line_chars.push(('-', hy_style));
         }
         out_lines.push(coalesce_styled_chars(&line_chars));
@@ -2553,7 +2561,8 @@ fn wrap_spans_proportional_indented(
     family: FontFamily,
     font_size_pt: f32,
 ) -> Vec<Vec<TextSpan>> {
-    let mut styled: Vec<(char, CharStyle)> = Vec::new();
+    let est_chars: usize = spans.iter().map(|s| s.text.len()).sum();
+    let mut styled: Vec<(char, CharStyle)> = Vec::with_capacity(est_chars);
     for s in spans {
         let st = CharStyle {
             bold: s.bold,
@@ -2568,12 +2577,12 @@ fn wrap_spans_proportional_indented(
         return vec![vec![plain_span("", false, false, false)]];
     }
 
-    let mut lines: Vec<Vec<(char, CharStyle)>> = Vec::new();
+    let mut out_lines: Vec<Vec<TextSpan>> = Vec::new();
     let mut pos = 0usize;
     let total = styled.len();
 
     while pos < total {
-        let is_first = lines.is_empty();
+        let is_first = out_lines.is_empty();
         if !is_first {
             while pos < total && styled[pos].0 == ' ' {
                 pos += 1;
@@ -2606,21 +2615,18 @@ fn wrap_spans_proportional_indented(
             last_space.filter(|&sp| sp > pos).unwrap_or(end)
         };
 
-        let mut slice = styled[pos..actual_end].to_vec();
-        while slice.last().map(|(c, _)| *c == ' ').unwrap_or(false) {
-            slice.pop();
+        let mut trimmed_end = actual_end;
+        while trimmed_end > pos && styled[trimmed_end - 1].0 == ' ' {
+            trimmed_end -= 1;
         }
-        lines.push(slice);
+        out_lines.push(coalesce_styled_chars(&styled[pos..trimmed_end]));
         pos = actual_end;
         if pos < total && styled[pos].0 == ' ' {
             pos += 1;
         }
     }
 
-    lines
-        .into_iter()
-        .map(|chars| coalesce_styled_chars(&chars))
-        .collect()
+    out_lines
 }
 
 fn compute_allowed_scenes(doc: &Document, options: &LayoutOptions) -> Option<HashSet<usize>> {
@@ -2951,7 +2957,8 @@ pub fn wrap_spans(
     hanging_indent: usize,
 ) -> Vec<Vec<TextSpan>> {
     let max_chars = max_chars.max(8);
-    let mut styled: Vec<(char, CharStyle)> = Vec::new();
+    let est_chars: usize = spans.iter().map(|s| s.text.len()).sum();
+    let mut styled: Vec<(char, CharStyle)> = Vec::with_capacity(est_chars);
     for s in spans {
         let st = CharStyle {
             bold: s.bold,
@@ -2967,12 +2974,13 @@ pub fn wrap_spans(
         return vec![vec![plain_span("", false, false, false)]];
     }
 
-    let mut lines: Vec<Vec<(char, CharStyle)>> = Vec::new();
+    let mut out_lines: Vec<Vec<TextSpan>> = Vec::new();
+    let mut padded_scratch: Vec<(char, CharStyle)> = Vec::new();
     let mut pos = 0usize;
     let total = styled.len();
 
     while pos < total {
-        let is_continuation = !lines.is_empty();
+        let is_continuation = !out_lines.is_empty();
         let prefix_spaces = if is_continuation {
             hanging_indent.min(max_chars / 2)
         } else {
@@ -3006,30 +3014,31 @@ pub fn wrap_spans(
             break_at.unwrap_or(pos + avail)
         };
 
-        let mut slice: Vec<(char, CharStyle)> = Vec::with_capacity(prefix_spaces + (end - pos));
-        if prefix_spaces > 0 {
+        let mut trimmed_end = end;
+        while trimmed_end > pos && styled[trimmed_end - 1].0 == ' ' {
+            trimmed_end -= 1;
+        }
+
+        if prefix_spaces == 0 {
+            out_lines.push(coalesce_styled_chars(&styled[pos..trimmed_end]));
+        } else {
+            padded_scratch.clear();
+            padded_scratch.reserve(prefix_spaces + (trimmed_end - pos));
             let pad_style = styled[pos].1;
             for _ in 0..prefix_spaces {
-                slice.push((' ', pad_style));
+                padded_scratch.push((' ', pad_style));
             }
-        }
-        slice.extend_from_slice(&styled[pos..end]);
-
-        while slice.last().map(|(c, _)| *c == ' ').unwrap_or(false) && slice.len() > prefix_spaces {
-            slice.pop();
+            padded_scratch.extend_from_slice(&styled[pos..trimmed_end]);
+            out_lines.push(coalesce_styled_chars(&padded_scratch));
         }
 
-        lines.push(slice);
         pos = end;
         if pos < total && styled[pos].0 == ' ' {
             pos += 1;
         }
     }
 
-    lines
-        .into_iter()
-        .map(|chars| coalesce_styled_chars(&chars))
-        .collect()
+    out_lines
 }
 
 fn coalesce_styled_chars(chars: &[(char, CharStyle)]) -> Vec<TextSpan> {
@@ -3038,7 +3047,7 @@ fn coalesce_styled_chars(chars: &[(char, CharStyle)]) -> Vec<TextSpan> {
     }
     let mut out: Vec<TextSpan> = Vec::new();
     let mut cur_style = chars[0].1;
-    let mut buf = String::new();
+    let mut buf = String::with_capacity(chars.len());
 
     for &(ch, st) in chars {
         if st != cur_style {

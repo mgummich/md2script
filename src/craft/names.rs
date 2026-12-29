@@ -37,14 +37,14 @@ const BANKS: &[CultureBank] = &[
             "Beatrice",
             "Blythe",
             "Caroline",
-            "celeste",
+            "Celeste",
             "Charlotte",
             "Claire",
             "Clara",
             "Cora",
             "Daphne",
             "Eleanor",
-            " Eliza",
+            "Eliza",
             "Elizabeth",
             "Eloise",
             "Evelyn",
@@ -64,7 +64,7 @@ const BANKS: &[CultureBank] = &[
             "Julia",
             "Juliet",
             "Katherine",
-            "laurel",
+            "Laurel",
             "Lillian",
             "Lucy",
             "Lydia",
@@ -82,18 +82,18 @@ const BANKS: &[CultureBank] = &[
             "Paige",
             "Penelope",
             "Phoebe",
-            "piper",
+            "Piper",
             "Rachel",
             "Rebecca",
             "Rosalind",
             "Rose",
-            "ruby",
+            "Ruby",
             "Ruth",
             "Sadie",
             "Sarah",
             "Scarlett",
-            " Stella",
-            " Susannah",
+            "Stella",
+            "Susannah",
             "Sylvia",
             "Tess",
             "Valerie",
@@ -108,7 +108,7 @@ const BANKS: &[CultureBank] = &[
             "Aaron",
             "Adam",
             "Adrian",
-            "alistair",
+            "Alistair",
             "Arthur",
             "Austin",
             "Benjamin",
@@ -130,7 +130,7 @@ const BANKS: &[CultureBank] = &[
             "Ethan",
             "Evan",
             "Felix",
-            "francis",
+            "Francis",
             "Franklin",
             "Gabriel",
             "Gareth",
@@ -148,10 +148,10 @@ const BANKS: &[CultureBank] = &[
             "Jacob",
             "James",
             "Jasper",
-            "jonah",
+            "Jonah",
             "Jonathan",
             "Julian",
-            " Kenneth",
+            "Kenneth",
             "Lawrence",
             "Leo",
             "Liam",
@@ -173,7 +173,7 @@ const BANKS: &[CultureBank] = &[
             "Philip",
             "Preston",
             "Raymond",
-            " Reid",
+            "Reid",
             "Richard",
             "Robert",
             "Russell",
@@ -192,8 +192,8 @@ const BANKS: &[CultureBank] = &[
         ],
         neutral: &[
             "Alex", "Avery", "Blake", "Cameron", "Casey", "Devon", "Ellis", "Emerson", "Finley",
-            " Harper", "Hayden", "Jordan", "Kendall", "Logan", "Morgan", "Parker", "Quinn",
-            "Reese", "Riley", "Robin", "Rowan", "Sage", "Sawyer", "Sloane", "Taylor",
+            "Harper", "Hayden", "Jordan", "Kendall", "Logan", "Morgan", "Parker", "Quinn", "Reese",
+            "Riley", "Robin", "Rowan", "Sage", "Sawyer", "Sloane", "Taylor",
         ],
         surnames: &[
             "Abbott",
@@ -220,8 +220,8 @@ const BANKS: &[CultureBank] = &[
             "Douglas",
             "Edwards",
             "Elliott",
-            " Ellis",
-            " Evans",
+            "Ellis",
+            "Evans",
             "Fletcher",
             "Foster",
             "Fraser",
@@ -230,7 +230,7 @@ const BANKS: &[CultureBank] = &[
             "Graham",
             "Grant",
             "Griffin",
-            "hale",
+            "Hale",
             "Hamilton",
             "Harper",
             "Harrison",
@@ -269,15 +269,15 @@ const BANKS: &[CultureBank] = &[
             "Parker",
             "Pearson",
             "Porter",
-            "powell",
+            "Powell",
             "Preston",
             "Quinn",
             "Ramsey",
             "Reed",
             "Reynolds",
             "Richards",
-            "robinson",
-            "ross",
+            "Robinson",
+            "Ross",
             "Russell",
             "Saunders",
             "Shaw",
@@ -288,7 +288,7 @@ const BANKS: &[CultureBank] = &[
             "Stewart",
             "Sullivan",
             "Sutton",
-            "tanner",
+            "Tanner",
             "Thornton",
             "Turner",
             "Vance",
@@ -296,10 +296,10 @@ const BANKS: &[CultureBank] = &[
             "Wallace",
             "Walsh",
             "Ward",
-            "warren",
+            "Warren",
             "Watson",
             "Webb",
-            "wells",
+            "Wells",
             "West",
             "Whitaker",
             "Wilkins",
@@ -310,7 +310,7 @@ const BANKS: &[CultureBank] = &[
         origin: "Spanish & Latin",
         female: &[
             "Adriana",
-            "alba",
+            "Alba",
             "Alejandra",
             "Alicia",
             "Alma",
@@ -320,7 +320,7 @@ const BANKS: &[CultureBank] = &[
             "Beatriz",
             "Bianca",
             "Camila",
-            "carla",
+            "Carla",
             "Carmen",
             "Catalina",
             "Cecilia",
@@ -329,26 +329,26 @@ const BANKS: &[CultureBank] = &[
             "Daniela",
             "Dolores",
             "Elena",
-            "elisa",
+            "Elisa",
             "Emilia",
             "Esmeralda",
             "Eva",
             "Fernanda",
             "Gabriela",
-            "gloria",
+            "Gloria",
             "Ines",
             "Irene",
             "Isabel",
             "Jimena",
             "Julieta",
-            "laura",
+            "Laura",
             "Leonor",
             "Lidia",
-            "lorena",
+            "Lorena",
             "Lucia",
             "Luisa",
             "Magdalena",
-            "marina",
+            "Marina",
             "Marisol",
             "Marta",
             "Mercedes",
@@ -358,7 +358,7 @@ const BANKS: &[CultureBank] = &[
             "Noemi",
             "Nuria",
             "Paloma",
-            "paula",
+            "Paula",
             "Pilar",
             "Raquel",
             "Renata",
@@ -372,10 +372,10 @@ const BANKS: &[CultureBank] = &[
             "Valentina",
             "Valeria",
             "Veronica",
-            "ximena",
+            "Ximena",
         ],
         male: &[
-            "adrián",
+            "Adrián",
             "Agustin",
             "Alejandro",
             "Alfonso",
@@ -395,7 +395,7 @@ const BANKS: &[CultureBank] = &[
             "Eduardo",
             "Emilio",
             "Enrique",
-            "ernesto",
+            "Ernesto",
             "Esteban",
             "Fabian",
             "Federico",
@@ -409,13 +409,13 @@ const BANKS: &[CultureBank] = &[
             "Hector",
             "Hugo",
             "Ignacio",
-            "ivan",
+            "Ivan",
             "Javier",
             "Joaquin",
             "Jorge",
             "Jose",
             "Juan",
-            "julian",
+            "Julian",
             "Leonardo",
             "Lorenzo",
             "Lucas",
@@ -427,13 +427,13 @@ const BANKS: &[CultureBank] = &[
             "Martin",
             "Mateo",
             "Matias",
-            "mauricio",
+            "Mauricio",
             "Miguel",
             "Nicolas",
             "Octavio",
             "Oscar",
             "Pablo",
-            "patricio",
+            "Patricio",
             "Pedro",
             "Rafael",
             "Ramon",
@@ -444,7 +444,7 @@ const BANKS: &[CultureBank] = &[
             "Salvador",
             "Santiago",
             "Sebastian",
-            "sergio",
+            "Sergio",
             "Tomas",
             "Vicente",
             "Victor",
@@ -464,13 +464,13 @@ const BANKS: &[CultureBank] = &[
             "Aguilar",
             "Alvarez",
             "Alvarado",
-            "arias",
+            "Arias",
             "Benitez",
             "Blanco",
             "Cabrera",
             "Calderon",
             "Campos",
-            "cardenas",
+            "Cardenas",
             "Castillo",
             "Castro",
             "Cervantes",
@@ -507,8 +507,8 @@ const BANKS: &[CultureBank] = &[
             "Leon",
             "Lopez",
             "Lozano",
-            "luna",
-            "maldonado",
+            "Luna",
+            "Maldonado",
             "Marquez",
             "Martinez",
             "Medina",
@@ -582,14 +582,14 @@ const BANKS: &[CultureBank] = &[
             "Chantal",
             "Chloe",
             "Claire",
-            " Clemence",
+            "Clemence",
             "Colette",
-            " Coralie",
+            "Coralie",
             "Delphine",
             "Elodie",
             "Elise",
             "Emmanuelle",
-            "estelle",
+            "Estelle",
             "Florence",
             "Gabrielle",
             "Genevieve",
@@ -599,37 +599,37 @@ const BANKS: &[CultureBank] = &[
             "Jeanne",
             "Juliette",
             "Laure",
-            "lea",
+            "Lea",
             "Leonie",
             "Louise",
-            "lucie",
+            "Lucie",
             "Madeleine",
             "Manon",
             "Margaux",
             "Marie",
             "Mathilde",
             "Melanie",
-            "mireille",
+            "Mireille",
             "Nadine",
-            "nathalie",
+            "Nathalie",
             "Noemie",
             "Odette",
             "Pauline",
-            "sabine",
+            "Sabine",
             "Salome",
             "Sandrine",
-            " Simone",
+            "Simone",
             "Solene",
             "Sophie",
             "Sylvie",
-            " Valerie",
+            "Valerie",
             "Veronique",
             "Victoire",
             "Vivienne",
             "Yvette",
         ],
         male: &[
-            "adrien",
+            "Adrien",
             "Alain",
             "Alexandre",
             "Antoine",
@@ -640,21 +640,21 @@ const BANKS: &[CultureBank] = &[
             "Bastien",
             "Benoit",
             "Bernard",
-            "charles",
+            "Charles",
             "Christian",
             "Claude",
             "Clement",
-            " Damien",
+            "Damien",
             "Denis",
             "Didier",
             "Edouard",
             "Emile",
             "Etienne",
-            "fabien",
+            "Fabien",
             "Florian",
             "Francois",
             "Gabriel",
-            "gaspard",
+            "Gaspard",
             "Gauthier",
             "Gerard",
             "Guillaume",
@@ -689,7 +689,7 @@ const BANKS: &[CultureBank] = &[
             "Stephane",
             "Thierry",
             "Thomas",
-            " Tristan",
+            "Tristan",
             "Valentin",
             "Vincent",
             "Xavier",
@@ -715,7 +715,7 @@ const BANKS: &[CultureBank] = &[
             "Bernard",
             "Bertrand",
             "Blanc",
-            "blanchard",
+            "Blanchard",
             "Bonnet",
             "Boucher",
             "Boyer",
@@ -726,7 +726,7 @@ const BANKS: &[CultureBank] = &[
             "Clement",
             "Collin",
             "Delacroix",
-            " Denis",
+            "Denis",
             "Deschamps",
             "Dubois",
             "Dufour",
@@ -745,7 +745,7 @@ const BANKS: &[CultureBank] = &[
             "Germain",
             "Girard",
             "Guerin",
-            "henry",
+            "Henry",
             "Hubert",
             "Jacquet",
             "Joly",
@@ -759,7 +759,7 @@ const BANKS: &[CultureBank] = &[
             "Lemoine",
             "Leroux",
             "Leroy",
-            "lucas",
+            "Lucas",
             "Marchand",
             "Marie",
             "Martin",
@@ -768,14 +768,14 @@ const BANKS: &[CultureBank] = &[
             "Mercier",
             "Meunier",
             "Meyer",
-            "michel",
+            "Michel",
             "Moreau",
             "Morel",
             "Morin",
             "Moulin",
             "Muller",
             "Noel",
-            "olivier",
+            "Olivier",
             "Perrot",
             "Petit",
             "Picard",
@@ -794,9 +794,9 @@ const BANKS: &[CultureBank] = &[
             "Roussel",
             "Roux",
             "Roy",
-            "schmitt",
+            "Schmitt",
             "Simon",
-            "tessier",
+            "Tessier",
             "Thomas",
             "Vasseur",
             "Vidal",
@@ -816,10 +816,10 @@ const BANKS: &[CultureBank] = &[
             "Claudia",
             "Cornelia",
             "Dagmar",
-            " Dorothea",
+            "Dorothea",
             "Elena",
             "Elisabeth",
-            " Elsa",
+            "Elsa",
             "Emilie",
             "Erika",
             "Franziska",
@@ -844,7 +844,7 @@ const BANKS: &[CultureBank] = &[
             "Luise",
             "Magdalena",
             "Maja",
-            "margarete",
+            "Margarete",
             "Marie",
             "Marlene",
             "Martina",
@@ -864,7 +864,7 @@ const BANKS: &[CultureBank] = &[
             "Ursula",
         ],
         male: &[
-            "alexander",
+            "Alexander",
             "Andreas",
             "Anton",
             "Benedikt",
@@ -891,7 +891,7 @@ const BANKS: &[CultureBank] = &[
             "Hans",
             "Heinrich",
             "Helmut",
-            "henrik",
+            "Henrik",
             "Hermann",
             "Jakob",
             "Jan",
@@ -908,11 +908,11 @@ const BANKS: &[CultureBank] = &[
             "Leon",
             "Lukas",
             "Manfred",
-            "matthias",
+            "Matthias",
             "Max",
-            "maximilian",
+            "Maximilian",
             "Michael",
-            "moritz",
+            "Moritz",
             "Niklas",
             "Norbert",
             "Oliver",
@@ -926,7 +926,7 @@ const BANKS: &[CultureBank] = &[
             "Robert",
             "Roland",
             "Rolf",
-            " Sebastian",
+            "Sebastian",
             "Stefan",
             "Sven",
             "Thomas",
@@ -964,7 +964,7 @@ const BANKS: &[CultureBank] = &[
             "Franke",
             "Friedrich",
             "Fuchs",
-            "graf",
+            "Graf",
             "Gross",
             "Gunther",
             "Haas",
@@ -972,12 +972,12 @@ const BANKS: &[CultureBank] = &[
             "Hartmann",
             "Heinrich",
             "Herrmann",
-            "hofmann",
+            "Hofmann",
             "Hoffmann",
             "Horn",
             "Huber",
             "Jager",
-            "jung",
+            "Jung",
             "Kaiser",
             "Keller",
             "Klein",
@@ -1009,7 +1009,7 @@ const BANKS: &[CultureBank] = &[
             "Pohl",
             "Richter",
             "Roth",
-            "sauer",
+            "Sauer",
             "Schafer",
             "Schmid",
             "Schmidt",
@@ -1048,11 +1048,11 @@ const BANKS: &[CultureBank] = &[
         origin: "Italian",
         female: &[
             "Alessia",
-            "alice",
+            "Alice",
             "Angelica",
             "Anna",
             "Arianna",
-            "aurora",
+            "Aurora",
             "Beatrice",
             "Benedetta",
             "Bianca",
@@ -1065,7 +1065,7 @@ const BANKS: &[CultureBank] = &[
             "Daniela",
             "Eleonora",
             "Elena",
-            "elisa",
+            "Elisa",
             "Elisabetta",
             "Emma",
             "Federica",
@@ -1075,7 +1075,7 @@ const BANKS: &[CultureBank] = &[
             "Ginevra",
             "Giorgia",
             "Giulia",
-            "greta",
+            "Greta",
             "Ilaria",
             "Irene",
             "Laura",
@@ -1085,7 +1085,7 @@ const BANKS: &[CultureBank] = &[
             "Luisa",
             "Margherita",
             "Maria",
-            "martina",
+            "Martina",
             "Matilde",
             "Michela",
             "Miriam",
@@ -1109,7 +1109,7 @@ const BANKS: &[CultureBank] = &[
             "Vittoria",
         ],
         male: &[
-            "alberto",
+            "Alberto",
             "Alessandro",
             "Alessio",
             "Andrea",
@@ -1185,7 +1185,7 @@ const BANKS: &[CultureBank] = &[
             "Benedetti",
             "Bernardi",
             "Bianchi",
-            "bianco",
+            "Bianco",
             "Bruno",
             "Caputo",
             "Carbone",
@@ -1206,7 +1206,7 @@ const BANKS: &[CultureBank] = &[
             "Esposito",
             "Fabbri",
             "Farina",
-            "ferrara",
+            "Ferrara",
             "Ferrari",
             "Ferraro",
             "Ferretti",
@@ -1235,7 +1235,7 @@ const BANKS: &[CultureBank] = &[
             "Martinelli",
             "Martini",
             "Martino",
-            "mazza",
+            "Mazza",
             "Messina",
             "Milani",
             "Monti",
@@ -1286,7 +1286,7 @@ const BANKS: &[CultureBank] = &[
             "Solveig", "Stella", "Thea", "Tilde", "Tove", "Tuva", "Vera", "Wilma", "Ylva",
         ],
         male: &[
-            "aksel",
+            "Aksel",
             "Alexander",
             "Anders",
             "Anton",
@@ -1313,7 +1313,7 @@ const BANKS: &[CultureBank] = &[
             "Johannes",
             "Jonas",
             "Kasper",
-            "kristian",
+            "Kristian",
             "Lars",
             "Leif",
             "Liam",
@@ -1347,7 +1347,7 @@ const BANKS: &[CultureBank] = &[
             "Vilhelm",
             "William",
         ],
-        neutral: &["disa", "Iben", "Kim", "Lo", "Mika", "Noa", "Robin", "Storm"],
+        neutral: &["Disa", "Iben", "Kim", "Lo", "Mika", "Noa", "Robin", "Storm"],
         surnames: &[
             "Aas",
             "Andersen",
@@ -1370,9 +1370,9 @@ const BANKS: &[CultureBank] = &[
             "Hansen",
             "Hansson",
             "Haugen",
-            "hedlund",
+            "Hedlund",
             "Hellstrom",
-            "henriksen",
+            "Henriksen",
             "Holm",
             "Holmberg",
             "Iversen",
@@ -1461,7 +1461,7 @@ const BANKS: &[CultureBank] = &[
             "Maria",
             "Marina",
             "Marta",
-            "mila",
+            "Mila",
             "Milena",
             "Nadia",
             "Natalia",
@@ -1609,14 +1609,14 @@ const BANKS: &[CultureBank] = &[
         female: &[
             "Aaliyah", "Amina", "Amira", "Aya", "Dalal", "Dania", "Dina", "Farah", "Fatima",
             "Hala", "Hana", "Huda", "Iman", "Ines", "Jamila", "Jana", "Karima", "Khadija", "Laila",
-            "Lamia", "Lana", "Leila", "Lina", "lubna", "Maha", "Malak", "Mariam", "Maya", "Mona",
+            "Lamia", "Lana", "Leila", "Lina", "Lubna", "Maha", "Malak", "Mariam", "Maya", "Mona",
             "Nadia", "Nadira", "Naima", "Noor", "Nour", "Rania", "Reem", "Rima", "Salma", "Samira",
             "Sara", "Soraya", "Tala", "Yasmin", "Yasmine", "Zahra", "Zainab", "Zara", "Zaynab",
         ],
         male: &[
             "Abbas", "Adel", "Ahmad", "Ahmed", "Ali", "Amir", "Anas", "Anwar", "Ayman", "Aziz",
             "Bilal", "Dawud", "Fadi", "Faisal", "Farid", "Faris", "Habib", "Hadi", "Hakim",
-            "Hamza", "Harun", "hasan", "Hassan", "Hisham", "Hussein", "Ibrahim", "Idris", "Imad",
+            "Hamza", "Harun", "Hasan", "Hassan", "Hisham", "Hussein", "Ibrahim", "Idris", "Imad",
             "Ismail", "Jamal", "Jamil", "Kamal", "Kareem", "Karim", "Khalid", "Khalil", "Mahmoud",
             "Malik", "Mansour", "Marwan", "Mazen", "Mehdi", "Mohammed", "Mustafa", "Nabil",
             "Nader", "Nadim", "Nasir", "Omar", "Qasim", "Rami", "Rashid", "Rayyan", "Sami",
@@ -1710,7 +1710,7 @@ const BANKS: &[CultureBank] = &[
             "Anjali",
             "Anushka",
             "Aparna",
-            "asha",
+            "Asha",
             "Avani",
             "Bhavna",
             "Chitra",
@@ -1731,7 +1731,7 @@ const BANKS: &[CultureBank] = &[
             "Lata",
             "Leela",
             "Madhuri",
-            "mala",
+            "Mala",
             "Meena",
             "Meera",
             "Mira",
@@ -1829,7 +1829,7 @@ const BANKS: &[CultureBank] = &[
         neutral: &["Arya", "Harsh", "Joti", "Kiran", "Noor", "Sagar", "Suman"],
         surnames: &[
             "Agarwal",
-            "ahuja",
+            "Ahuja",
             "Anand",
             "Arora",
             "Banerjee",
@@ -1904,7 +1904,7 @@ const BANKS: &[CultureBank] = &[
     CultureBank {
         origin: "East Asian",
         female: &[
-            "Aiko", "Akari", "ami", "Ayaka", "Chie", "Emi", "Eun-ji", "Fang", "Hana", "Haruka",
+            "Aiko", "Akari", "Ami", "Ayaka", "Chie", "Emi", "Eun-ji", "Fang", "Hana", "Haruka",
             "Hina", "Hye-jin", "Jia", "Ji-woo", "Jing", "Kaori", "Keiko", "Lan", "Lei", "Li",
             "Lin", "Linh", "Mai", "Maki", "Mayu", "Mei", "Mi-sun", "Mika", "Min-ji", "Mina",
             "Miyu", "Nana", "Naomi", "Natsuki", "Qing", "Rei", "Rina", "Riko", "Sakura", "Saki",
@@ -2053,7 +2053,7 @@ const BANKS: &[CultureBank] = &[
             "Okada",
             "Okamoto",
             "Ono",
-            "ota",
+            "Ota",
             "Park",
             "Peng",
             "Qian",
@@ -2155,7 +2155,7 @@ const BANKS: &[CultureBank] = &[
             "Mwangi",
             "Nnamdi",
             "Obinna",
-            "oche",
+            "Oche",
             "Olumide",
             "Oluwaseun",
             "Ousmane",
@@ -2260,7 +2260,7 @@ const BANKS: &[CultureBank] = &[
             "Dimitra",
             "Eirene",
             "Elena",
-            "eleni",
+            "Eleni",
             "Evangelia",
             "Fotini",
             "Georgia",
@@ -2268,7 +2268,7 @@ const BANKS: &[CultureBank] = &[
             "Irene",
             "Kalliopi",
             "Katerina",
-            "konstantina",
+            "Konstantina",
             "Kyriaki",
             "Lydia",
             "Maria",
@@ -2331,7 +2331,7 @@ const BANKS: &[CultureBank] = &[
             "Vasileios",
             "Yannis",
         ],
-        neutral: &["Alexis", "aris", "Louka", "Niko", "Paris"],
+        neutral: &["Alexis", "Aris", "Louka", "Niko", "Paris"],
         surnames: &[
             "Alexiou",
             "Anagnostou",
@@ -2393,12 +2393,68 @@ pub fn available_origins() -> Vec<&'static str> {
     BANKS.iter().map(|b| b.origin).collect()
 }
 
-fn clean_cap(raw: &str) -> String {
-    let t = raw.trim();
-    let mut chars = t.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        return hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn pick_gender_pool_entry(
+    bank: &CultureBank,
+    want_gender: Option<&str>,
+    raw_index: usize,
+) -> Option<(&'static str, &'static str)> {
+    match want_gender {
+        Some("F") if !bank.female.is_empty() => {
+            Some(("F", bank.female[raw_index % bank.female.len()]))
+        }
+        Some("M") if !bank.male.is_empty() => Some(("M", bank.male[raw_index % bank.male.len()])),
+        Some("N") if !bank.neutral.is_empty() => {
+            Some(("N", bank.neutral[raw_index % bank.neutral.len()]))
+        }
+        None => {
+            let f_len = bank.female.len();
+            let m_len = bank.male.len();
+            let n_len = bank.neutral.len();
+            let total = f_len + m_len + n_len;
+            if total == 0 {
+                return None;
+            }
+            let idx = raw_index % total;
+            if idx < f_len {
+                Some(("F", bank.female[idx]))
+            } else if idx < f_len + m_len {
+                Some(("M", bank.male[idx - f_len]))
+            } else {
+                Some(("N", bank.neutral[idx - f_len - m_len]))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn make_name_entry(
+    first: &'static str,
+    surname: &'static str,
+    gender: &'static str,
+    origin: &'static str,
+) -> CharacterNameEntry {
+    let mut full_name = String::with_capacity(first.len() + 1 + surname.len());
+    full_name.push_str(first);
+    full_name.push(' ');
+    full_name.push_str(surname);
+    CharacterNameEntry {
+        full_name,
+        first_name: first.to_string(),
+        surname: surname.to_string(),
+        gender,
+        origin,
     }
 }
 
@@ -2412,26 +2468,73 @@ pub fn search_character_names(
     let q = query.trim().to_ascii_lowercase();
     let limit = limit.clamp(1, 150);
     let want_origin = origin_filter
-        .map(|s| s.trim())
+        .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let want_gender = gender_filter
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| matches!(s.as_str(), "F" | "M" | "N"));
 
     let mut results = Vec::with_capacity(limit);
+
+    // Fast path: rotate across origins when query and origin filter are empty so top results show global diversity.
+    if q.is_empty() && want_origin.is_none() {
+        let mut round = 0usize;
+        while results.len() < limit && round < 80 {
+            for (b_idx, bank) in BANKS.iter().enumerate() {
+                if bank.surnames.is_empty() {
+                    continue;
+                }
+                let Some((g_code, first)) = pick_gender_pool_entry(
+                    bank,
+                    want_gender.as_deref(),
+                    round * 7 + seed * 11 + b_idx * 5,
+                ) else {
+                    continue;
+                };
+                let s_idx = (round * 19 + seed * 23 + b_idx * 13) % bank.surnames.len();
+                results.push(make_name_entry(
+                    first,
+                    bank.surnames[s_idx],
+                    g_code,
+                    bank.origin,
+                ));
+                if results.len() >= limit {
+                    break;
+                }
+            }
+            round += 1;
+        }
+        return NameSearchResponse {
+            total_database_combinations: total_combinations(),
+            origins: available_origins(),
+            results,
+        };
+    }
+
+    let want_origin_lower = want_origin.map(str::to_ascii_lowercase);
+    let has_space_query = q.contains(' ');
     let mut step = 0usize;
 
     for (b_idx, bank) in BANKS.iter().enumerate() {
-        if let Some(orig) = want_origin
-            && !bank
-                .origin
-                .to_ascii_lowercase()
-                .contains(&orig.to_ascii_lowercase())
+        if let Some(ref orig_l) = want_origin_lower
+            && !contains_ascii_case_insensitive(bank.origin, orig_l)
         {
             continue;
         }
+        if bank.surnames.is_empty() {
+            continue;
+        }
 
-        let groups: [(&'static str, &[&str]); 3] =
+        let fallback_surname: Option<&'static str> = if !q.is_empty() {
+            bank.surnames
+                .iter()
+                .copied()
+                .find(|s| contains_ascii_case_insensitive(s, &q))
+        } else {
+            None
+        };
+
+        let groups: [(&'static str, &[&'static str]); 3] =
             [("F", bank.female), ("M", bank.male), ("N", bank.neutral)];
 
         for (g_code, names) in groups {
@@ -2440,36 +2543,29 @@ pub fn search_character_names(
             {
                 continue;
             }
-            if names.is_empty() || bank.surnames.is_empty() {
+            if names.is_empty() {
                 continue;
             }
 
-            for (n_idx, &raw_first) in names.iter().enumerate() {
-                let first = clean_cap(raw_first);
-                // Pair deterministically using prime stride + seed so varied combinations surface cleanly
+            for (n_idx, &first) in names.iter().enumerate() {
                 let s_idx = (n_idx * 17 + b_idx * 31 + seed * 13 + step) % bank.surnames.len();
                 step = step.wrapping_add(7);
-                let surname = clean_cap(bank.surnames[s_idx]);
-                let full = format!("{} {}", first, surname);
+                let surname = bank.surnames[s_idx];
 
                 if !q.is_empty() {
-                    let full_l = full.to_ascii_lowercase();
-                    if !full_l.contains(&q) {
-                        // Also check if query matches another surname in this bank for this first name
-                        if let Some(&alt_sur) = bank
-                            .surnames
-                            .iter()
-                            .find(|s| s.trim().to_ascii_lowercase().contains(&q))
-                        {
-                            let alt_s = clean_cap(alt_sur);
-                            let alt_full = format!("{} {}", first, alt_s);
-                            results.push(CharacterNameEntry {
-                                full_name: alt_full,
-                                first_name: first,
-                                surname: alt_s,
-                                gender: g_code,
-                                origin: bank.origin,
-                            });
+                    let first_matches = contains_ascii_case_insensitive(first, &q);
+                    let sur_matches = contains_ascii_case_insensitive(surname, &q);
+                    if !first_matches && !sur_matches {
+                        if has_space_query {
+                            let entry = make_name_entry(first, surname, g_code, bank.origin);
+                            if contains_ascii_case_insensitive(&entry.full_name, &q) {
+                                results.push(entry);
+                                if results.len() >= limit {
+                                    break;
+                                }
+                            }
+                        } else if let Some(alt_s) = fallback_surname {
+                            results.push(make_name_entry(first, alt_s, g_code, bank.origin));
                             if results.len() >= limit {
                                 break;
                             }
@@ -2478,13 +2574,7 @@ pub fn search_character_names(
                     }
                 }
 
-                results.push(CharacterNameEntry {
-                    full_name: full,
-                    first_name: first,
-                    surname,
-                    gender: g_code,
-                    origin: bank.origin,
-                });
+                results.push(make_name_entry(first, surname, g_code, bank.origin));
 
                 if results.len() >= limit {
                     break;
@@ -2499,46 +2589,45 @@ pub fn search_character_names(
         }
     }
 
-    // Rotate/distribute across origins when query is empty so top results show global diversity
-    if q.is_empty() && want_origin.is_none() {
-        results.clear();
-        let mut round = 0usize;
-        while results.len() < limit && round < 80 {
-            for (b_idx, bank) in BANKS.iter().enumerate() {
-                let pool: Vec<(&'static str, &str)> = bank
-                    .female
-                    .iter()
-                    .map(|&s| ("F", s))
-                    .chain(bank.male.iter().map(|&s| ("M", s)))
-                    .chain(bank.neutral.iter().map(|&s| ("N", s)))
-                    .filter(|(g, _)| want_gender.as_deref().map(|w| w == *g).unwrap_or(true))
-                    .collect();
-                if pool.is_empty() {
-                    continue;
-                }
-                let p_idx = (round * 7 + seed * 11 + b_idx * 5) % pool.len();
-                let (g_code, raw_f) = pool[p_idx];
-                let s_idx = (round * 19 + seed * 23 + b_idx * 13) % bank.surnames.len();
-                let first = clean_cap(raw_f);
-                let surname = clean_cap(bank.surnames[s_idx]);
-                results.push(CharacterNameEntry {
-                    full_name: format!("{} {}", first, surname),
-                    first_name: first,
-                    surname,
-                    gender: g_code,
-                    origin: bank.origin,
-                });
-                if results.len() >= limit {
-                    break;
-                }
-            }
-            round += 1;
-        }
-    }
-
     NameSearchResponse {
         total_database_combinations: total_combinations(),
         origins: available_origins(),
         results,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BANKS;
+
+    #[test]
+    fn all_static_name_banks_are_trimmed_and_title_cased() {
+        for bank in BANKS {
+            assert_eq!(bank.origin, bank.origin.trim());
+            for (kind, list) in [
+                ("female", bank.female),
+                ("male", bank.male),
+                ("neutral", bank.neutral),
+                ("surnames", bank.surnames),
+            ] {
+                for &entry in list {
+                    assert!(
+                        !entry.is_empty() && entry == entry.trim(),
+                        "Untrimmed {} literal {:?} in {}",
+                        kind,
+                        entry,
+                        bank.origin
+                    );
+                    let first_ch = entry.chars().next().unwrap();
+                    assert!(
+                        first_ch.is_uppercase(),
+                        "Lowercase initial in {} literal {:?} in {}",
+                        kind,
+                        entry,
+                        bank.origin
+                    );
+                }
+            }
+        }
     }
 }

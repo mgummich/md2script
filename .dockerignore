@@ -2,10 +2,14 @@ target/
 .git/
 .github/
 docs/
+examples/
+tests/
 site/
 mkdocs.yml
-scripts/.workspace/
-scripts/*.local.*
+AGENTS.md
+Makefile
+scripts/
+plugins/
 *.pdf
 *.db
 *.db-wal

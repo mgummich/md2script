@@ -8,9 +8,7 @@
 
 ## Verification Checklist
 
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --all-targets -- -D warnings` passes with zero warnings
-- [ ] `cargo test --all-targets` passes (and regression tests added where applicable)
-- [ ] `web/engine.wasm` rebuilt if shared core modules changed
-- [ ] `node --check` passes on modified `web/*.js` / `plugins/*.js` files
-- [ ] Documentation (`docs/` / `README.md`) updated and `mkdocs build --strict` passes
+- [ ] `make check` passes (`rustfmt --check` + `clippy -D warnings` + JS syntax + unit/integration tests)
+- [ ] `make wasm` executed if shared core modules (`parser`, `rendering`, `craft`, `collab`) changed
+- [ ] `make docs-check` passes (doctests, `examples/`, CLI flag parity, and Markdown links)
+- [ ] `mkdocs build --strict` (`make docs-build`) passes if `docs/` or `mkdocs.yml` changed

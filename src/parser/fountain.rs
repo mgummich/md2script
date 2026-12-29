@@ -1186,11 +1186,8 @@ pub fn build_outline_and_stats(
 
     // Attach inline [[ notes ]] and structured tags (color, storyline/beat, marker, review, omitted)
     for note in &doc.notes {
-        if let Some(target) = flat
-            .iter_mut()
-            .rev()
-            .find(|item| item.node.line <= note.line)
-        {
+        let insert_pos = flat.partition_point(|item| item.node.line <= note.line);
+        if let Some(target) = insert_pos.checked_sub(1).and_then(|i| flat.get_mut(i)) {
             let trimmed = note.text.trim();
             let lower = trimmed.to_ascii_lowercase();
             if let Some(val) = strip_tag_prefix(&lower, trimmed, &["color:", "color "]) {
@@ -1218,20 +1215,26 @@ pub fn build_outline_and_stats(
         }
     }
 
-    // Update end_line for section nodes so a section spans all children up to the next section of <= depth
-    let flat_len = flat.len();
-    for idx in 0..flat_len {
+    // Update end_line for section nodes in O(N) using a monotonic depth stack so each section
+    // spans all descendants up to the next section of <= depth.
+    let mut open_sections: Vec<usize> = Vec::new();
+    for idx in 0..flat.len() {
         if flat[idx].node.kind == "section" {
-            let my_depth = flat[idx].node.depth;
-            let mut span_end = doc.total_lines;
-            for next_item in flat.iter().skip(idx + 1) {
-                if next_item.node.kind == "section" && next_item.node.depth <= my_depth {
-                    span_end = next_item.node.line.saturating_sub(1);
+            let cur_depth = flat[idx].node.depth;
+            let boundary = flat[idx].node.line.saturating_sub(1);
+            while let Some(&prev_idx) = open_sections.last() {
+                if flat[prev_idx].node.depth >= cur_depth {
+                    open_sections.pop();
+                    flat[prev_idx].node.end_line = boundary.max(flat[prev_idx].node.line);
+                } else {
                     break;
                 }
             }
-            flat[idx].node.end_line = span_end.max(flat[idx].node.line);
+            open_sections.push(idx);
         }
+    }
+    for prev_idx in open_sections {
+        flat[prev_idx].node.end_line = doc.total_lines.max(flat[prev_idx].node.line);
     }
 
     // Fold flat items into a proper nested tree by `depth`
@@ -1315,21 +1318,25 @@ fn record_dialogue(
     }
     *dialogue_words += words;
 
-    let entry = char_map
-        .entry(key.clone())
-        .or_insert_with(|| CharacterStat {
-            name: key,
-            cues: 0,
-            lines: 0,
-            words: 0,
-            scenes: 0,
-            first_line: d.line,
-        });
-    entry.cues += 1;
-    entry.lines += speech_lines;
-    entry.words += words;
-    if first_in_scene {
-        entry.scenes += 1;
+    if let Some(entry) = char_map.get_mut(&key) {
+        entry.cues += 1;
+        entry.lines += speech_lines;
+        entry.words += words;
+        if first_in_scene {
+            entry.scenes += 1;
+        }
+    } else {
+        char_map.insert(
+            key.clone(),
+            CharacterStat {
+                name: key,
+                cues: 1,
+                lines: speech_lines,
+                words,
+                scenes: usize::from(first_in_scene),
+                first_line: d.line,
+            },
+        );
     }
 }
 

@@ -134,15 +134,18 @@ pub fn analyze_script(
         .collect();
 
     // 2. Who Talks With Whom network + Character Presence Matrix + Representation shares
-    let mut edge_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut edge_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut sorted_chars: Vec<&str> = Vec::new();
     for s in &flat_scenes {
-        let mut sorted_chars = s.characters.clone();
-        sorted_chars.sort();
+        sorted_chars.clear();
+        sorted_chars.extend(s.characters.iter().map(String::as_str));
+        sorted_chars.sort_unstable();
         sorted_chars.dedup();
         for i in 0..sorted_chars.len() {
             for j in (i + 1)..sorted_chars.len() {
-                let pair = (sorted_chars[i].clone(), sorted_chars[j].clone());
-                *edge_counts.entry(pair).or_insert(0) += 1;
+                *edge_counts
+                    .entry((sorted_chars[i], sorted_chars[j]))
+                    .or_insert(0) += 1;
             }
         }
     }
@@ -171,8 +174,8 @@ pub fn analyze_script(
     let network_edges: Vec<NetworkEdge> = edge_counts
         .into_iter()
         .map(|((source, target), shared_scenes)| NetworkEdge {
-            source,
-            target,
+            source: source.to_string(),
+            target: target.to_string(),
             shared_scenes,
         })
         .collect();

@@ -30,7 +30,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Material for MkDocs
-        run: pip install mkdocs-material
+        run: pip install -r docs/requirements.txt
 
       - name: Build static site
         run: mkdocs build --strict --site-dir site

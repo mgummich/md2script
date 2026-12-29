@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -20,7 +20,7 @@ pub const WORKSPACE_DB_FILENAME: &str = "studio.db";
 /// character operations accumulate for a script.
 const CRDT_COMPACT_OP_THRESHOLD: i64 = 256;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -289,9 +289,14 @@ pub fn open_connection(scripts_dir: &Path) -> Result<Connection> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let locked_version: i64 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
         let mut migrated_files = Vec::new();
-        if locked_version < SCHEMA_VERSION {
+        if locked_version < 1 {
             tx.execute_batch(SCHEMA_V1_SQL)?;
             migrated_files = migrate_legacy_workspace_files(&tx, &meta_dir)?;
+        }
+        if locked_version < 2 {
+            apply_schema_v2(&tx)?;
+        }
+        if locked_version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -305,6 +310,42 @@ pub fn open_connection(scripts_dir: &Path) -> Result<Connection> {
     }
 
     Ok(conn)
+}
+
+/// Upgrade a v1 workspace database to v2 idempotently:
+/// 1. Index `sessions(username COLLATE NOCASE)` for `O(log N)` user session revocation.
+/// 2. Add nullable `(title, size_bytes, mtime_ns)` summary cache columns to `script_meta`
+///    so `GET /api/scripts` avoids reading unchanged script files from disk.
+fn apply_schema_v2(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username COLLATE NOCASE);",
+    )?;
+
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(script_meta)")?;
+        let col_names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in col_names {
+            existing_cols.insert(col?);
+        }
+    }
+
+    for (col_name, sql_type) in [
+        ("title", "TEXT"),
+        ("size_bytes", "INTEGER"),
+        ("mtime_ns", "INTEGER"),
+    ] {
+        if !existing_cols.contains(col_name) {
+            tx.execute(
+                &format!(
+                    "ALTER TABLE script_meta ADD COLUMN {} {}",
+                    col_name, sql_type
+                ),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn role_to_str(role: UserRole) -> &'static str {
@@ -492,14 +533,14 @@ fn migrate_legacy_workspace_files(tx: &Transaction<'_>, meta_dir: &Path) -> Resu
 
 /* ========================= USERS & SESSIONS ========================= */
 
-pub fn db_has_any_users(conn: &Connection) -> Result<bool> {
+pub(crate) fn db_has_any_users(conn: &Connection) -> Result<bool> {
     let exists: Option<i64> = conn
         .query_row("SELECT 1 FROM users LIMIT 1", [], |row| row.get(0))
         .optional()?;
     Ok(exists.is_some())
 }
 
-pub fn db_load_users(conn: &Connection) -> Result<Vec<UserAccount>> {
+pub(crate) fn db_load_users(conn: &Connection) -> Result<Vec<UserAccount>> {
     let mut stmt = conn.prepare_cached(
         "SELECT username, salt, password_hash, role, created_at
          FROM users
@@ -519,7 +560,7 @@ pub fn db_load_users(conn: &Connection) -> Result<Vec<UserAccount>> {
         .map_err(Into::into)
 }
 
-pub fn db_find_user(conn: &Connection, username: &str) -> Result<Option<UserAccount>> {
+pub(crate) fn db_find_user(conn: &Connection, username: &str) -> Result<Option<UserAccount>> {
     let mut stmt = conn.prepare_cached(
         "SELECT username, salt, password_hash, role, created_at
          FROM users
@@ -539,12 +580,13 @@ pub fn db_find_user(conn: &Connection, username: &str) -> Result<Option<UserAcco
     .map_err(Into::into)
 }
 
-pub fn db_upsert_user(
+pub(crate) fn db_upsert_user(
     conn: &mut Connection,
     username: &str,
     password_hash: &str,
     role: UserRole,
     now_rfc3339: &str,
+    revoke_existing_sessions: bool,
 ) -> Result<UserSummary> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing: Option<(String, String)> = tx
@@ -560,6 +602,12 @@ pub fn db_upsert_user(
             "UPDATE users SET salt = '', password_hash = ?1, role = ?2 WHERE username = ?3",
             params![password_hash, role_to_str(role), canonical_name],
         )?;
+        if revoke_existing_sessions {
+            tx.execute(
+                "DELETE FROM sessions WHERE username = ?1 COLLATE NOCASE",
+                params![canonical_name],
+            )?;
+        }
         UserSummary {
             username: canonical_name,
             role,
@@ -581,7 +629,7 @@ pub fn db_upsert_user(
     Ok(summary)
 }
 
-pub fn db_delete_user(conn: &mut Connection, username: &str) -> Result<bool> {
+pub(crate) fn db_delete_user(conn: &mut Connection, username: &str) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let removed = tx.execute(
         "DELETE FROM users WHERE username = ?1",
@@ -598,7 +646,7 @@ pub fn db_delete_user(conn: &mut Connection, username: &str) -> Result<bool> {
     Ok(removed > 0)
 }
 
-pub fn db_load_sessions(conn: &Connection) -> Result<Vec<PersistedSession>> {
+pub(crate) fn db_load_sessions(conn: &Connection) -> Result<Vec<PersistedSession>> {
     let mut stmt = conn.prepare_cached(
         "SELECT token, username, role, created_unix, expires_unix
          FROM sessions
@@ -620,7 +668,7 @@ pub fn db_load_sessions(conn: &Connection) -> Result<Vec<PersistedSession>> {
         .map_err(Into::into)
 }
 
-pub fn db_insert_session(
+pub(crate) fn db_insert_session(
     conn: &mut Connection,
     sess: &PersistedSession,
     now_unix: u64,
@@ -645,7 +693,7 @@ pub fn db_insert_session(
     Ok(())
 }
 
-pub fn db_resolve_session(
+pub(crate) fn db_resolve_session(
     conn: &Connection,
     token: &str,
     now_unix: u64,
@@ -671,7 +719,7 @@ pub fn db_resolve_session(
     .map_err(Into::into)
 }
 
-pub fn db_revoke_session(conn: &mut Connection, token: &str, now_unix: u64) -> Result<bool> {
+pub(crate) fn db_revoke_session(conn: &mut Connection, token: &str, now_unix: u64) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let deleted = tx.execute(
         "DELETE FROM sessions WHERE token = ?1",
@@ -702,7 +750,7 @@ fn map_share_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareLink> {
     })
 }
 
-pub fn db_load_all_shares(conn: &Connection) -> Result<Vec<ShareLink>> {
+pub(crate) fn db_load_all_shares(conn: &Connection) -> Result<Vec<ShareLink>> {
     let mut stmt = conn.prepare_cached(
         "SELECT token, script_id, label, created_by, created_at, expires_unix, passcode_hash
          FROM share_links
@@ -713,7 +761,10 @@ pub fn db_load_all_shares(conn: &Connection) -> Result<Vec<ShareLink>> {
         .map_err(Into::into)
 }
 
-pub fn db_list_shares_for_script(conn: &Connection, script_id: &str) -> Result<Vec<ShareLink>> {
+pub(crate) fn db_list_shares_for_script(
+    conn: &Connection,
+    script_id: &str,
+) -> Result<Vec<ShareLink>> {
     let mut stmt = conn.prepare_cached(
         "SELECT token, script_id, label, created_by, created_at, expires_unix, passcode_hash
          FROM share_links
@@ -725,7 +776,7 @@ pub fn db_list_shares_for_script(conn: &Connection, script_id: &str) -> Result<V
         .map_err(Into::into)
 }
 
-pub fn db_insert_share(conn: &Connection, link: &ShareLink) -> Result<()> {
+pub(crate) fn db_insert_share(conn: &Connection, link: &ShareLink) -> Result<()> {
     conn.execute(
         "INSERT INTO share_links
          (token, script_id, label, created_by, created_at, expires_unix, passcode_hash)
@@ -743,7 +794,7 @@ pub fn db_insert_share(conn: &Connection, link: &ShareLink) -> Result<()> {
     Ok(())
 }
 
-pub fn db_resolve_share(conn: &Connection, token: &str) -> Result<Option<ShareLink>> {
+pub(crate) fn db_resolve_share(conn: &Connection, token: &str) -> Result<Option<ShareLink>> {
     let mut stmt = conn.prepare_cached(
         "SELECT token, script_id, label, created_by, created_at, expires_unix, passcode_hash
          FROM share_links
@@ -754,7 +805,7 @@ pub fn db_resolve_share(conn: &Connection, token: &str) -> Result<Option<ShareLi
         .map_err(Into::into)
 }
 
-pub fn db_delete_share(conn: &Connection, token: &str) -> Result<bool> {
+pub(crate) fn db_delete_share(conn: &Connection, token: &str) -> Result<bool> {
     let deleted = conn.execute(
         "DELETE FROM share_links WHERE token = ?1",
         params![token.trim()],
@@ -764,7 +815,7 @@ pub fn db_delete_share(conn: &Connection, token: &str) -> Result<bool> {
 
 /* ========================= SCRIPT METADATA & SNAPSHOTS ========================= */
 
-pub fn db_load_script_meta(conn: &Connection, slug: &str) -> Result<ScriptWorkspaceMeta> {
+pub(crate) fn db_load_script_meta(conn: &Connection, slug: &str) -> Result<ScriptWorkspaceMeta> {
     let mut stmt = conn.prepare_cached("SELECT meta_json FROM script_meta WHERE slug = ?1")?;
     let raw: Option<String> = stmt.query_row(params![slug], |row| row.get(0)).optional()?;
     match raw {
@@ -773,7 +824,7 @@ pub fn db_load_script_meta(conn: &Connection, slug: &str) -> Result<ScriptWorksp
     }
 }
 
-pub fn db_save_script_meta(
+pub(crate) fn db_save_script_meta(
     conn: &Connection,
     slug: &str,
     meta: &ScriptWorkspaceMeta,
@@ -793,9 +844,32 @@ pub fn db_save_script_meta(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct ScriptListIndexRow {
+    pub project: String,
+    pub episode_code: Option<String>,
+    pub cached_title: Option<String>,
+    pub cached_size_bytes: Option<u64>,
+    pub cached_mtime_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceScriptIndex {
+    pub rows: HashMap<String, ScriptListIndexRow>,
+    pub dirty_crdt_slugs: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptCacheUpdate {
+    pub slug: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+}
+
 /// Fetch `(project, episode_code)` for all scripts in a single indexed scan without
 /// deserializing full lookbook, shelf, or review thread payloads.
-pub fn db_load_script_project_summaries(
+pub(crate) fn db_load_script_project_summaries(
     conn: &Connection,
 ) -> Result<HashMap<String, (String, Option<String>)>> {
     let mut stmt = conn.prepare_cached("SELECT slug, project, episode_code FROM script_meta")?;
@@ -809,7 +883,85 @@ pub fn db_load_script_project_summaries(
         .map_err(Into::into)
 }
 
-pub fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Result<()> {
+/// Fetch cached script listing summaries plus any script IDs with unflushed CRDT journal state
+/// in a single batched database read for `GET /api/scripts`.
+pub(crate) fn db_load_workspace_script_index(conn: &Connection) -> Result<WorkspaceScriptIndex> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT slug, project, episode_code, title, size_bytes, mtime_ns FROM script_meta",
+    )?;
+    let mapped = stmt.query_map([], |row| {
+        let slug: String = row.get(0)?;
+        let raw_size: Option<i64> = row.get(4)?;
+        Ok((
+            slug,
+            ScriptListIndexRow {
+                project: row.get(1)?,
+                episode_code: row.get(2)?,
+                cached_title: row.get(3)?,
+                cached_size_bytes: raw_size.map(|v| v.max(0) as u64),
+                cached_mtime_ns: row.get(5)?,
+            },
+        ))
+    })?;
+    let mut rows = HashMap::new();
+    for item in mapped {
+        let (slug, entry) = item?;
+        rows.insert(slug, entry);
+    }
+
+    let mut dirty_stmt = conn.prepare_cached(
+        "SELECT DISTINCT script_id FROM crdt_op_log
+         UNION
+         SELECT script_id FROM crdt_checkpoints WHERE unflushed != 0",
+    )?;
+    let dirty_rows = dirty_stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut dirty_crdt_slugs = HashSet::new();
+    for item in dirty_rows {
+        dirty_crdt_slugs.insert(item?);
+    }
+
+    Ok(WorkspaceScriptIndex {
+        rows,
+        dirty_crdt_slugs,
+    })
+}
+
+pub(crate) fn db_upsert_script_cache_entries(
+    conn: &mut Connection,
+    entries: &[ScriptCacheUpdate],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let default_project = ScriptWorkspaceMeta::default().project;
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO script_meta
+             (slug, project, episode_code, meta_json, updated_at, title, size_bytes, mtime_ns)
+             VALUES (?1, ?2, NULL, '{}', ?3, ?4, ?5, ?6)
+             ON CONFLICT(slug) DO UPDATE SET
+                 title = excluded.title,
+                 size_bytes = excluded.size_bytes,
+                 mtime_ns = excluded.mtime_ns",
+        )?;
+        for entry in entries {
+            stmt.execute(params![
+                entry.slug,
+                default_project,
+                now,
+                entry.title,
+                entry.size_bytes as i64,
+                entry.mtime_ns,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "DELETE FROM crdt_op_log WHERE script_id = ?1",
@@ -823,11 +975,19 @@ pub fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Result<()>
         "DELETE FROM share_links WHERE script_id = ?1",
         params![slug],
     )?;
+    tx.execute(
+        "UPDATE script_meta SET title = NULL, size_bytes = NULL, mtime_ns = NULL WHERE slug = ?1",
+        params![slug],
+    )?;
     tx.commit()?;
     Ok(())
 }
 
-pub fn db_insert_snapshot(conn: &Connection, slug: &str, rec: &SnapshotRecord) -> Result<()> {
+pub(crate) fn db_insert_snapshot(
+    conn: &Connection,
+    slug: &str,
+    rec: &SnapshotRecord,
+) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO snapshots
          (script_id, id, label, revision_color, created_at, git_commit, content, size_bytes)
@@ -846,7 +1006,7 @@ pub fn db_insert_snapshot(conn: &Connection, slug: &str, rec: &SnapshotRecord) -
     Ok(())
 }
 
-pub fn db_list_snapshots(conn: &Connection, slug: &str) -> Result<Vec<SnapshotSummary>> {
+pub(crate) fn db_list_snapshots(conn: &Connection, slug: &str) -> Result<Vec<SnapshotSummary>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, label, revision_color, created_at, git_commit, size_bytes
          FROM snapshots
@@ -868,7 +1028,7 @@ pub fn db_list_snapshots(conn: &Connection, slug: &str) -> Result<Vec<SnapshotSu
         .map_err(Into::into)
 }
 
-pub fn db_get_snapshot(
+pub(crate) fn db_get_snapshot(
     conn: &Connection,
     slug: &str,
     snap_id: &str,
@@ -894,7 +1054,7 @@ pub fn db_get_snapshot(
 
 /* ========================= WRITING SPRINTS ========================= */
 
-pub fn db_load_sprints(conn: &Connection) -> Result<SprintTracker> {
+pub(crate) fn db_load_sprints(conn: &Connection) -> Result<SprintTracker> {
     let (word_goal, page_goal): (i64, i64) = conn
         .query_row(
             "SELECT daily_word_goal, daily_page_goal FROM sprint_config WHERE id = 1",
@@ -931,7 +1091,7 @@ pub fn db_load_sprints(conn: &Connection) -> Result<SprintTracker> {
     })
 }
 
-pub fn db_save_sprints_full(conn: &mut Connection, tracker: &SprintTracker) -> Result<()> {
+pub(crate) fn db_save_sprints_full(conn: &mut Connection, tracker: &SprintTracker) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO sprint_config (id, daily_word_goal, daily_page_goal)
@@ -967,7 +1127,7 @@ pub fn db_save_sprints_full(conn: &mut Connection, tracker: &SprintTracker) -> R
 
 /// Append a single sprint session and/or update daily goals in `O(1)` without rewriting
 /// historical sprint rows.
-pub fn db_record_sprint(
+pub(crate) fn db_record_sprint(
     conn: &mut Connection,
     daily_word_goal: Option<usize>,
     daily_page_goal: Option<usize>,
@@ -1101,7 +1261,7 @@ fn write_checkpoint_and_truncate_tx(
 /// Append a delta batch of CRDT operations to the WAL journal. When the uncompacted
 /// operation count reaches `CRDT_COMPACT_OP_THRESHOLD`, automatically fold into
 /// `crdt_checkpoints` inside the same ACID transaction.
-pub fn db_append_crdt_ops(
+pub(crate) fn db_append_crdt_ops(
     conn: &mut Connection,
     script_id: &str,
     revision: u64,
@@ -1166,7 +1326,7 @@ pub fn db_append_crdt_ops(
 
 /// Checkpoint the CRDT state and truncate `crdt_op_log` after `disk_content` has been
 /// persisted to the `.fountain`/`.md` file on disk.
-pub fn db_checkpoint_crdt_for_disk(
+pub(crate) fn db_checkpoint_crdt_for_disk(
     conn: &mut Connection,
     script_id: &str,
     revision: u64,
@@ -1190,7 +1350,7 @@ pub fn db_checkpoint_crdt_for_disk(
 
 /// Hydrate a collaborative room from `crdt_checkpoints` + `crdt_op_log`, reconciling
 /// uncompacted crash-journaled keystrokes with any external disk edits.
-pub fn db_hydrate_crdt_room(
+pub(crate) fn db_hydrate_crdt_room(
     conn: &mut Connection,
     script_id: &str,
     disk_content: &str,
@@ -1333,7 +1493,7 @@ pub fn db_hydrate_crdt_room(
 
 /// Zero-allocation B-tree check on normal HTTP `GET` reads; replays CRDT journal and
 /// reconciles only when uncompacted or unflushed journal edits exist after an unclean stop.
-pub fn db_recover_unflushed_manuscript(
+pub(crate) fn db_recover_unflushed_manuscript(
     conn: &mut Connection,
     script_id: &str,
     disk_content: &str,
@@ -1357,7 +1517,7 @@ pub fn db_recover_unflushed_manuscript(
     }
 }
 
-pub fn db_pending_crdt_op_count(conn: &Connection, script_id: &str) -> Result<usize> {
+pub(crate) fn db_pending_crdt_op_count(conn: &Connection, script_id: &str) -> Result<usize> {
     let count: i64 = conn.query_row(
         "SELECT COALESCE(SUM(op_count), 0) FROM crdt_op_log WHERE script_id = ?1",
         params![script_id],

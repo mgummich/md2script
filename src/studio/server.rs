@@ -17,19 +17,21 @@ use crate::layout::{
 use crate::lookup::{GrammarReport, LookupResponse, analyze_grammar, lookup_word};
 use crate::names::{NameSearchResponse, search_character_names};
 use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
+use crate::store::ScriptCacheUpdate;
 use crate::templates::{FEATURE_FILM_TEMPLATE, ScriptTemplate, builtin_templates};
 use crate::workspace::{
     PluginDescriptor, ScriptWorkspaceMeta, ShareAccessResult, ShareLink, SnapshotRecord,
     SnapshotSummary, SprintEntry, SprintTracker, UserRole, UserSummary, append_crdt_journal_ops,
     checkpoint_crdt_for_disk, create_or_update_user, create_persisted_session,
     create_share_link_with_options, create_snapshot, delete_script_workspace_records,
-    delete_share_link, delete_user, ensure_plugins_dir, get_snapshot, has_any_users,
-    hydrate_crdt_room, list_plugins, list_share_links_for_script, list_snapshots, list_users,
-    load_script_meta, load_script_project_summaries, load_sprints, record_sprint_session,
-    recover_unflushed_manuscript, resolve_persisted_session, revoke_persisted_session,
-    save_script_meta, spawn_file_watcher, three_way_merge_lines, verify_share_link_access,
+    delete_share_link, delete_user, get_snapshot, has_any_users, hydrate_crdt_room, list_plugins,
+    list_share_links_for_script, list_snapshots, list_users, load_script_meta, load_sprints,
+    load_workspace_script_index, record_sprint_session, recover_unflushed_manuscript,
+    resolve_persisted_session, revoke_persisted_session, save_script_meta, spawn_file_watcher,
+    three_way_merge_lines, upsert_script_cache_entries, verify_share_link_access,
     verify_user_credentials,
 };
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -133,7 +135,18 @@ impl AppState {
         *self.has_users_cache.write().await = Some(exists);
         exists
     }
+
+    async fn evict_user_sessions(&self, username: &str) {
+        let target = username.trim();
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        self.sessions.write().await.retain(|_, s| {
+            (s.expires_unix == 0 || s.expires_unix > now_unix)
+                && !s.username.eq_ignore_ascii_case(target)
+        });
+    }
 }
+
+const MAX_ASSET_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 fn token_matches_constant_time(candidate: &str, expected: &str) -> bool {
     bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
@@ -432,10 +445,11 @@ async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthS
         });
     }
     let now_unix = Utc::now().timestamp().max(0) as u64;
-    if let Some(mem) = state.sessions.read().await.get(tok).cloned()
-        && (mem.expires_unix == 0 || mem.expires_unix > now_unix)
-    {
-        return Some(mem);
+    if let Some(mem) = state.sessions.read().await.get(tok).cloned() {
+        if mem.expires_unix == 0 || mem.expires_unix > now_unix {
+            return Some(mem);
+        }
+        state.sessions.write().await.remove(tok);
     }
     if let Some(persisted) = resolve_persisted_session(&state.scripts_dir, tok).await {
         let sess = AuthSession {
@@ -444,11 +458,9 @@ async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthS
             created_unix: persisted.created_unix,
             expires_unix: persisted.expires_unix,
         };
-        state
-            .sessions
-            .write()
-            .await
-            .insert(tok.to_string(), sess.clone());
+        let mut sessions = state.sessions.write().await;
+        sessions.retain(|_, s| s.expires_unix == 0 || s.expires_unix > now_unix);
+        sessions.insert(tok.to_string(), sess.clone());
         return Some(sess);
     }
     None
@@ -545,7 +557,6 @@ pub async fn ensure_scripts_dir(dir: &Path) -> std::io::Result<()> {
         let starter = dir.join("the-glass-horizon.fountain");
         tokio::fs::write(starter, FEATURE_FILM_TEMPLATE).await?;
     }
-    let _ = ensure_plugins_dir(Path::new("plugins")).await;
     Ok(())
 }
 
@@ -555,11 +566,14 @@ async fn serve_static_asset(
     fallback: &'static str,
     mime: &'static str,
 ) -> Response {
-    let disk_path = web_dir.join(filename);
-    let body = tokio::fs::read_to_string(disk_path)
-        .await
-        .unwrap_or_else(|_| fallback.to_string());
-    ([(header::CONTENT_TYPE, mime)], body).into_response()
+    let bytes = match tokio::fs::read(web_dir.join(filename)).await {
+        Ok(raw) => Bytes::from(raw),
+        Err(_) => match tokio::fs::read(Path::new("src/web").join(filename)).await {
+            Ok(raw) => Bytes::from(raw),
+            Err(_) => Bytes::from_static(fallback.as_bytes()),
+        },
+    };
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
 }
 
 async fn serve_index(State(s): State<Arc<AppState>>) -> Response {
@@ -654,10 +668,13 @@ async fn serve_wasm_client_js(State(s): State<Arc<AppState>>) -> Response {
     .await
 }
 async fn serve_engine_wasm(State(s): State<Arc<AppState>>) -> Response {
-    let disk_path = s.web_dir.join("engine.wasm");
-    let bytes = tokio::fs::read(disk_path)
-        .await
-        .unwrap_or_else(|_| EMBEDDED_ENGINE_WASM.to_vec());
+    let bytes = match tokio::fs::read(s.web_dir.join("engine.wasm")).await {
+        Ok(b) => Bytes::from(b),
+        Err(_) => match tokio::fs::read(Path::new("src/web/engine.wasm")).await {
+            Ok(b) => Bytes::from(b),
+            Err(_) => Bytes::from_static(EMBEDDED_ENGINE_WASM),
+        },
+    };
     ([(header::CONTENT_TYPE, "application/wasm")], bytes).into_response()
 }
 async fn serve_manifest(State(s): State<Arc<AppState>>) -> Response {
@@ -772,11 +789,12 @@ async fn api_auth_login(
                 created_unix: persisted.created_unix,
                 expires_unix: persisted.expires_unix,
             };
-            state
-                .sessions
-                .write()
-                .await
-                .insert(persisted.token.clone(), sess);
+            {
+                let now_unix = Utc::now().timestamp().max(0) as u64;
+                let mut sessions = state.sessions.write().await;
+                sessions.retain(|_, s| s.expires_unix == 0 || s.expires_unix > now_unix);
+                sessions.insert(persisted.token.clone(), sess);
+            }
             return Ok(Json(serde_json::json!({
                 "token": persisted.token,
                 "username": user.username,
@@ -839,6 +857,7 @@ async fn api_upsert_user(
     let created = create_or_update_user(&state.scripts_dir, &req.username, &req.password, role)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.evict_user_sessions(&created.username).await;
     *state.has_users_cache.write().await = Some(true);
     Ok(Json(created))
 }
@@ -854,6 +873,7 @@ async fn api_delete_user(
     let deleted = delete_user(&state.scripts_dir, &username)
         .await
         .map_err(internal_err)?;
+    state.evict_user_sessions(&username).await;
     let still_has = has_any_users(&state.scripts_dir).await;
     *state.has_users_cache.write().await = Some(still_has);
     Ok(Json(serde_json::json!({ "deleted": deleted })))
@@ -1175,22 +1195,29 @@ async fn api_import(
         "Fountain / Plain Text"
     };
 
-    if lower.ends_with(".textbundle") || lower.ends_with(".highland") {
-        let (fountain, shelf_json) =
-            import_textbundle(&raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        return Ok(Json(ImportResponse {
-            fountain,
-            shelf_json,
-            detected_format: detected.to_string(),
-        }));
-    }
-
-    let fountain = import_any_to_fountain(&req.filename, &raw)
+    let is_bundle = lower.ends_with(".textbundle") || lower.ends_with(".highland");
+    let filename = req.filename;
+    let (fountain, shelf_json) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<String>)> {
+            if is_bundle {
+                import_textbundle(&raw)
+            } else {
+                let text = import_any_to_fountain(&filename, &raw)?;
+                Ok((text, None))
+            }
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Import worker failed: {}", e),
+            )
+        })?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     Ok(Json(ImportResponse {
         fountain,
-        shelf_json: None,
+        shelf_json,
         detected_format: detected.to_string(),
     }))
 }
@@ -1409,15 +1436,32 @@ async fn api_report(
     ))
 }
 
+fn metadata_mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 async fn api_list_scripts(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SavedScriptSummary>>, (StatusCode, String)> {
     let mut rd = tokio::fs::read_dir(&state.scripts_dir)
         .await
         .map_err(internal_err)?;
-    let project_summaries = load_script_project_summaries(&state.scripts_dir).await;
+    let index = load_workspace_script_index(&state.scripts_dir).await;
+    let active_rooms: HashMap<String, String> = {
+        let rooms = state.rooms.read().await;
+        rooms
+            .iter()
+            .filter(|(_, r)| r.tx.receiver_count() > 0)
+            .map(|(k, r)| (k.clone(), r.content.clone()))
+            .collect()
+    };
     let default_project = ScriptWorkspaceMeta::default().project;
     let mut items = Vec::new();
+    let mut cache_updates = Vec::new();
 
     while let Some(entry) = rd.next_entry().await.map_err(internal_err)? {
         let path = entry.path();
@@ -1425,12 +1469,9 @@ async fn api_list_scripts(
             continue;
         }
         let meta = entry.metadata().await.map_err(internal_err)?;
-        let updated_unix = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mtime_ns = metadata_mtime_ns(&meta);
+        let disk_size = meta.len();
+        let updated_unix = (mtime_ns.max(0) as u64) / 1_000_000_000;
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1441,15 +1482,42 @@ async fn api_list_scripts(
             .and_then(|s| s.to_str())
             .unwrap_or("script")
             .to_string();
-        let content = read_script_with_journal_recovery(&state, &id, &path)
-            .await
-            .unwrap_or_default();
-        let size_bytes = content.len() as u64;
-        let title = infer_script_title(&content, &id);
-        let (project, episode_code) = project_summaries
-            .get(&id)
-            .cloned()
+
+        let indexed_row = index.rows.get(&id);
+        let (project, episode_code) = indexed_row
+            .map(|r| (r.project.clone(), r.episode_code.clone()))
             .unwrap_or_else(|| (default_project.clone(), None));
+
+        let (title, size_bytes) = if let Some(live_content) = active_rooms.get(&id) {
+            (
+                infer_script_title(live_content, &id),
+                live_content.len() as u64,
+            )
+        } else if !index.dirty_crdt_slugs.contains(&id)
+            && let Some(row) = indexed_row
+            && row.cached_mtime_ns == Some(mtime_ns)
+            && row.cached_size_bytes == Some(disk_size)
+            && let Some(ref cached_title) = row.cached_title
+        {
+            (cached_title.clone(), disk_size)
+        } else {
+            let content = read_script_with_journal_recovery(&state, &id, &path)
+                .await
+                .unwrap_or_default();
+            let inferred_title = infer_script_title(&content, &id);
+            let effective_size = content.len() as u64;
+            let refreshed_mtime_ns = tokio::fs::metadata(&path)
+                .await
+                .map(|m| metadata_mtime_ns(&m))
+                .unwrap_or(mtime_ns);
+            cache_updates.push(ScriptCacheUpdate {
+                slug: id.clone(),
+                title: inferred_title.clone(),
+                size_bytes: effective_size,
+                mtime_ns: refreshed_mtime_ns,
+            });
+            (inferred_title, effective_size)
+        };
 
         items.push(SavedScriptSummary {
             id,
@@ -1460,6 +1528,10 @@ async fn api_list_scripts(
             updated_unix,
             size_bytes,
         });
+    }
+
+    if !cache_updates.is_empty() {
+        let _ = upsert_script_cache_entries(&state.scripts_dir, cache_updates).await;
     }
 
     items.sort_by(|a, b| {
@@ -1648,9 +1720,34 @@ async fn api_upload_asset(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AssetUploadRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let trimmed_b64 = req.data_base64.trim();
+    if trimmed_b64.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Asset payload cannot be empty".into(),
+        ));
+    }
+    if trimmed_b64.len() > (MAX_ASSET_UPLOAD_BYTES * 4) / 3 + 16 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Asset exceeds 10 MiB upload limit".into(),
+        ));
+    }
     let raw = base64::engine::general_purpose::STANDARD
-        .decode(req.data_base64.trim())
+        .decode(trimmed_b64)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {}", e)))?;
+    if raw.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Asset payload cannot be empty".into(),
+        ));
+    }
+    if raw.len() > MAX_ASSET_UPLOAD_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Asset exceeds 10 MiB upload limit".into(),
+        ));
+    }
     let safe_name = format!(
         "{}-{}",
         &Uuid::new_v4().to_string()[..8],
@@ -2152,6 +2249,18 @@ async fn write_script_to_disk(
         .unwrap_or("script.fountain")
         .to_string();
     let title = infer_script_title(content, slug);
+    if let Ok(fmeta) = tokio::fs::metadata(&path).await {
+        let _ = upsert_script_cache_entries(
+            dir,
+            vec![ScriptCacheUpdate {
+                slug: slug.to_string(),
+                title: title.clone(),
+                size_bytes: content.len() as u64,
+                mtime_ns: metadata_mtime_ns(&fmeta),
+            }],
+        )
+        .await;
+    }
     let meta = load_script_meta(dir, slug).await;
 
     Ok(Json(SavedScriptDetail {

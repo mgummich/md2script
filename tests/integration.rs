@@ -1622,3 +1622,430 @@ async fn wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end() {
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
+
+#[tokio::test]
+async fn session_revocation_upload_bounds_and_lexicon_index_regression() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "md2script_revocation_test_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    ensure_scripts_dir(&tmp_dir).await.unwrap();
+
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("nonexistent_web_override"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    // 1. Zero-copy embedded static fallback works when no local override directory exists
+    let js_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_res.status(), StatusCode::OK);
+
+    // 2. Create Admin + Editor, cache Editor's active token in memory, then verify immediate
+    //    revocation upon role/password update AND upon user deletion without server restart.
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "admin_boss",
+                        "password": "admin-secret-1",
+                        "role": "admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let admin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "admin_boss",
+                        "password": "admin-secret-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin_tok = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(admin_login.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "staff_writer",
+                        "password": "writer-pass-1",
+                        "role": "editor"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let writer_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "staff_writer",
+                        "password": "writer-pass-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let writer_tok_1 = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(writer_login.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Prime in-memory session cache with an authenticated read
+    let ok_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, format!("Bearer {}", writer_tok_1))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_before.status(), StatusCode::OK);
+
+    // Admin downgrades staff_writer to Viewer & rotates password -> old token must be 401 immediately
+    let downgrade_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "staff_writer",
+                        "password": "writer-pass-2",
+                        "role": "viewer"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(downgrade_res.status(), StatusCode::OK);
+
+    let revoked_after_update = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, format!("Bearer {}", writer_tok_1))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_after_update.status(), StatusCode::UNAUTHORIZED);
+
+    // Re-login with rotated credentials, verify active session works, then delete user -> 401 immediately
+    let writer_login_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "staff_writer",
+                        "password": "writer-pass-2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let writer_tok_2 = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(writer_login_2.into_body(), 65536).await.unwrap(),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/auth/users/STAFF_WRITER")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+
+    let revoked_after_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .header(header::AUTHORIZATION, format!("Bearer {}", writer_tok_2))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_after_delete.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Asset upload validation bounds (400 on empty, 413 on >10 MiB)
+    let empty_asset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({ "filename": "empty.png", "data_base64": "   " })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_asset.status(), StatusCode::BAD_REQUEST);
+
+    let huge_b64 = "A".repeat(14_000_000);
+    let oversized_asset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_tok))
+                .body(Body::from(
+                    serde_json::json!({ "filename": "huge.png", "data_base64": huge_b64 })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_asset.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Pre-indexed Lexicon & Name DB parity checks
+    let rev_syn = md2script::lookup::lookup_word("revolver");
+    assert!(rev_syn.synonyms.contains(&"gun".to_string()));
+    let irr_rhyme = md2script::lookup::lookup_word("through");
+    assert!(irr_rhyme.rhymes.contains(&"blue".to_string()));
+    let thought_rhyme = md2script::lookup::lookup_word("thought");
+    assert!(thought_rhyme.rhymes.contains(&"caught".to_string()));
+    let multi_name =
+        md2script::names::search_character_names("Rostova", Some("Slavic"), None, 5, 1);
+    assert!(!multi_name.results.is_empty());
+    assert!(multi_name.results.iter().all(|r| r.surname == "Rostova"));
+    let space_name =
+        md2script::names::search_character_names("Ada ", Some("English"), Some("F"), 3, 1);
+    assert!(!space_name.results.is_empty());
+    assert!(space_name.results.iter().all(|r| r.first_name == "Ada"));
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+#[tokio::test]
+async fn sqlite_v1_to_v2_migration_and_script_list_cache_invalidation() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("md2script_v2_mig_test_{}", uuid::Uuid::new_v4()));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    let ws_dir = tmp_dir.join(".workspace");
+    tokio::fs::create_dir_all(&ws_dir).await.unwrap();
+
+    // 1. Seed a genuine SCHEMA_VERSION = 1 SQLite database (no idx_sessions_username,
+    //    and script_meta without title / size_bytes / mtime_ns columns).
+    {
+        let db_path = md2script::store::workspace_db_path(&tmp_dir);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                username      TEXT PRIMARY KEY COLLATE NOCASE,
+                salt          TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role          TEXT NOT NULL,
+                created_at    TEXT NOT NULL
+            );
+            CREATE TABLE sessions (
+                token        TEXT PRIMARY KEY,
+                username     TEXT NOT NULL,
+                role         TEXT NOT NULL,
+                created_unix INTEGER NOT NULL,
+                expires_unix INTEGER NOT NULL
+            );
+            CREATE TABLE script_meta (
+                slug         TEXT PRIMARY KEY,
+                project      TEXT NOT NULL,
+                episode_code TEXT,
+                meta_json    TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            );
+            CREATE TABLE crdt_checkpoints (
+                script_id    TEXT PRIMARY KEY,
+                revision     INTEGER NOT NULL,
+                disk_sha256  TEXT NOT NULL,
+                base_content TEXT NOT NULL,
+                crdt_json    TEXT NOT NULL,
+                unflushed    INTEGER NOT NULL DEFAULT 0,
+                updated_unix INTEGER NOT NULL
+            );
+            CREATE TABLE crdt_op_log (
+                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                script_id    TEXT NOT NULL,
+                revision     INTEGER NOT NULL,
+                sender       TEXT NOT NULL,
+                op_count     INTEGER NOT NULL,
+                ops_json     TEXT NOT NULL,
+                created_unix INTEGER NOT NULL
+            );
+            INSERT INTO script_meta (slug, project, episode_code, meta_json, updated_at)
+            VALUES ('episode-two', 'season-one', 'S01E02', '{\"project\":\"season-one\",\"episode_code\":\"S01E02\"}', '2026-12-28T00:00:00Z');
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    tokio::fs::write(
+        tmp_dir.join("episode-two.fountain"),
+        "Title: COLD ORBIT\n\nINT. STATION - NIGHT\n\nSilence.\n",
+    )
+    .await
+    .unwrap();
+
+    // 2. Opening via store::with_db must seamlessly upgrade v1 -> v2 while preserving data
+    let (user_ver, has_username_idx) = md2script::store::with_db(&tmp_dir, |conn| {
+        let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        let idx_exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_username')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((ver, idx_exists != 0))
+    })
+    .await
+    .unwrap();
+    assert_eq!(user_ver, 2);
+    assert!(
+        has_username_idx,
+        "Expected idx_sessions_username index after v2 migration"
+    );
+
+    // 3. First GET /api/scripts populates cached (title, size_bytes, mtime_ns) while preserving v1 project/episode_code
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("nonexistent_web_override"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    let list_1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_1.status(), StatusCode::OK);
+    let items_1: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_1.into_body(), 65536).await.unwrap()).unwrap();
+    let ep_1 = &items_1.as_array().unwrap()[0];
+    assert_eq!(ep_1["id"], "episode-two");
+    assert_eq!(ep_1["title"], "COLD ORBIT");
+    assert_eq!(ep_1["project"], "season-one");
+    assert_eq!(ep_1["episode_code"], "S01E02");
+
+    let index_after_1 = md2script::workspace::load_workspace_script_index(&tmp_dir).await;
+    let cached_row = index_after_1
+        .rows
+        .get("episode-two")
+        .expect("cached row exists");
+    assert_eq!(cached_row.cached_title.as_deref(), Some("COLD ORBIT"));
+    assert!(cached_row.cached_size_bytes.is_some());
+    assert!(cached_row.cached_mtime_ns.is_some());
+
+    // 4. External disk edit changing manuscript content invalidates cache and refreshes title & size
+    tokio::fs::write(
+        tmp_dir.join("episode-two.fountain"),
+        "Title: SOLAR FLARE EXPANDED\n\nINT. STATION - NIGHT\n\nAlarms blare across the ring.\n",
+    )
+    .await
+    .unwrap();
+
+    let list_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_2.status(), StatusCode::OK);
+    let items_2: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_2.into_body(), 65536).await.unwrap()).unwrap();
+    let ep_2 = &items_2.as_array().unwrap()[0];
+    assert_eq!(ep_2["title"], "SOLAR FLARE EXPANDED");
+    assert_eq!(ep_2["project"], "season-one");
+    assert_eq!(ep_2["episode_code"], "S01E02");
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}

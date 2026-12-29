@@ -101,21 +101,78 @@ pub fn melt_pdf_to_fountain(pdf_bytes: &[u8]) -> Result<String> {
     Ok(assemble_fountain_blocks(&title_entries, &body_blocks))
 }
 
-fn try_external_ocr_fallback(pdf_bytes: &[u8]) -> Option<String> {
-    let tmp = std::env::temp_dir().join(format!("md2script-melt-{}.pdf", std::process::id()));
-    std::fs::write(&tmp, pdf_bytes).ok()?;
-    let out = Command::new("pdftotext")
-        .args(["-layout", tmp.to_str()?, "-"])
-        .output()
-        .ok();
-    let _ = std::fs::remove_file(&tmp);
-    if let Some(res) = out
-        && res.status.success()
-    {
-        let txt = String::from_utf8_lossy(&res.stdout);
-        if !txt.trim().is_empty() {
-            return Some(import_plain_text(&txt));
+const EXTERNAL_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_OCR_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn run_subprocess_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(MAX_OCR_STDOUT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
+    }?;
+
+    if !status.success() {
+        return None;
+    }
+    reader.join().ok()
+}
+
+fn try_external_ocr_fallback(pdf_bytes: &[u8]) -> Option<String> {
+    let tmp = std::env::temp_dir().join(format!("md2script-melt-{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, pdf_bytes).ok()?;
+    let guard = TempFileGuard(tmp);
+    let tmp_str = guard.0.to_str()?;
+    let stdout = run_subprocess_with_timeout(
+        "pdftotext",
+        &["-layout", tmp_str, "-"],
+        EXTERNAL_OCR_TIMEOUT,
+    )?;
+    let txt = String::from_utf8_lossy(&stdout);
+    if !txt.trim().is_empty() {
+        return Some(import_plain_text(&txt));
     }
     None
 }
@@ -988,5 +1045,39 @@ fn emit_dual_right_column(right_lines: &[&MergedLine], blocks: &mut Vec<(String,
             blocks.push(("Dialogue".into(), t.to_string()));
         }
         last_y = Some(rl.y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TempFileGuard, run_subprocess_with_timeout};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn temp_file_guard_removes_file_on_drop() {
+        let path = std::env::temp_dir().join(format!("md2script-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"%PDF-stub").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempFileGuard(path.clone());
+        }
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_captures_output_and_enforces_timeout() {
+        let ok_out =
+            run_subprocess_with_timeout("printf", &["INT. ROOM - DAY"], Duration::from_secs(2))
+                .expect("printf should succeed");
+        assert_eq!(ok_out, b"INT. ROOM - DAY");
+
+        let t0 = Instant::now();
+        let timed_out = run_subprocess_with_timeout("sleep", &["5"], Duration::from_millis(60));
+        assert!(timed_out.is_none(), "hung subprocess must return None");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "subprocess must be killed promptly on timeout"
+        );
     }
 }

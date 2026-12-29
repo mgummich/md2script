@@ -502,12 +502,16 @@ function classifyPosJs(word, prevPos = null, prevWord = "", nextWord = "", atCla
   return null;
 }
 
+const HTML_TAG_SPLIT_RE = /(<[^>]+>)/g;
+const POS_WORD_TOKEN_RE = /\b([A-Za-z]{1,})\b/g;
+const CLAUSE_BREAK_RE = /[.!?;:—]/;
+
 function applyGrammarPosHighlight(escapedHtml, mode) {
   return escapedHtml
-    .split(/(<[^>]+>)/g)
+    .split(HTML_TAG_SPLIT_RE)
     .map((chunk) => {
-      if (chunk.startsWith("<")) return chunk;
-      const toks = Array.from(chunk.matchAll(/\b([A-Za-z]{1,})\b/g)).map((m) => ({
+      if (!chunk || chunk.startsWith("<")) return chunk;
+      const toks = Array.from(chunk.matchAll(POS_WORD_TOKEN_RE), (m) => ({
         word: m[1],
         lower: m[1].toLowerCase(),
         idx: m.index,
@@ -519,7 +523,7 @@ function applyGrammarPosHighlight(escapedHtml, mode) {
       for (let i = 0; i < toks.length; i++) {
         const t = toks[i];
         const between = chunk.slice(cursor, t.idx);
-        const clauseStart = i === 0 || /[.!?;:—]/.test(between);
+        const clauseStart = i === 0 || CLAUSE_BREAK_RE.test(between);
         if (clauseStart) prevPos = null;
         const prevW = i > 0 && !clauseStart ? toks[i - 1].lower : "";
         const nextW = i + 1 < toks.length ? toks[i + 1].lower : "";
@@ -855,23 +859,25 @@ function syncVirtualizedPreviewPages() {
 
   const viewTop = els.previewScroll.scrollTop;
   const viewBottom = viewTop + Math.max(600, els.previewScroll.clientHeight);
-  let firstVis = 0;
-  let lastVis = total - 1;
-  let foundFirst = false;
 
-  for (let i = 0; i < total; i++) {
-    const sh = vp.shells[i];
-    const top = sh.offsetTop;
-    const bot = top + sh.offsetHeight;
-    if (!foundFirst && bot >= viewTop) {
-      firstVis = i;
-      foundFirst = true;
+  // Binary search monotonically ordered page shells to avoid O(N) DOM layout reads per scroll frame.
+  let lo = 0;
+  let hi = total - 1;
+  let firstVis = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const sh = vp.shells[mid];
+    if (sh.offsetTop + sh.offsetHeight >= viewTop) {
+      firstVis = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
     }
-    if (top <= viewBottom) {
-      lastVis = i;
-    } else if (foundFirst) {
-      break;
-    }
+  }
+
+  let lastVis = firstVis;
+  while (lastVis + 1 < total && vp.shells[lastVis + 1].offsetTop <= viewBottom) {
+    lastVis += 1;
   }
 
   const mountStart = Math.max(0, firstVis - 3);
@@ -881,7 +887,7 @@ function syncVirtualizedPreviewPages() {
   }
 
   // Unmount distant pages outside ±6 buffer to keep DOM lightweight at 60 FPS
-  for (const mountedIdx of Array.from(vp.mounted)) {
+  for (const mountedIdx of vp.mounted) {
     if (mountedIdx < firstVis - 6 || mountedIdx > lastVis + 6) {
       const sh = vp.shells[mountedIdx];
       if (sh) sh.innerHTML = "";

@@ -1,0 +1,28 @@
+# md2script
+
+> Self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, dramaturgy analytics engine, real-time RGA CRDT writers' room, and pure-Rust ISO PDF 1.4 / EPUB 3 / DOCX publisher.
+
+## Tutorials (Start Here)
+
+- [Getting Started](tutorials/getting-started.md): Install via Docker Compose or Cargo, rebuild `engine.wasm`, tour the studio in 5 minutes, and understand the workspace folder layout.
+
+## How-To Guides
+
+- [Studio Workspace & Views](guides/studio-workspace.md): Use Split/Overview/Corkboard/Timeline/Analytics views, POS grammar highlighting, `/Lookup` lexicon & rhymes, scoped Find & Replace, and keyboard shortcuts.
+- [Publishing Formats & Production](guides/publishing-and-production.md): Typeset across 14 script/book modes, binary TrueType Unicode subsetting, locked `A`-pages (`1 -> 1A -> 2`), WGA revision colors, actor sides, watermarks, and PDF Melter.
+- [Self-Hosting & Security](guides/self-hosting.md): Configure Docker Compose, Caddy/Nginx TLS + WebSockets, Argon2id RBAC (`admin`/`editor`/`viewer`), `/share/{token}` table-read links, and online WAL SQLite backups.
+- [Writing Studio Plugins](guides/writing-plugins.md): Author custom browser JavaScript plugins using `window.Md2ScriptPlugins` and Studio theme variables.
+- [Troubleshooting](guides/troubleshooting.md): Resolve WASM sync, Linux container Unicode fonts, reverse-proxy WebSocket upgrades, payload limits, and SQLite account recovery.
+
+## Technical Reference
+
+- [Fountain 1.1 & Markdown Syntax](reference/fountain-syntax.md): Complete syntax specification including title pages, forced slugs/cues/action, dual dialogue, `[[color]]` / `[[storyline]]` / `[[review]]` tags, and embedded PNG/JPEG images.
+- [CLI Reference](reference/cli.md): All flags, defaults, and examples for `md2script serve`, `export`, `melt`, `report`, and `inspect`.
+- [REST, WebSocket & Plugin API](reference/api-and-plugins.md): HTTP endpoint catalog, `/api/ws/{id}` CRDT delta protocol, `/api/events` SSE stream, and `window.Md2ScriptPlugins` JavaScript SDK.
+- [Configuration & SQLite Schema](reference/configuration-and-storage.md): Server flags, environment variables, `LayoutOptions` JSON schema, and WAL SQLite `.workspace/studio.db` Entity-Relationship diagram.
+
+## Explanation & Architecture Decision Records
+
+- [Architecture & Internals](explanation/architecture.md): Dual native/`wasm32` module boundary, Knuth-Plass + binary TTF subsetter pipeline, and RGA CRDT + WAL SQLite crash-recovery sequence.
+- [ADR-0001: Current Architecture](adr/0001-current-architecture.md): Core stack decisions and trade-offs.
+- [ADR-0000: Template](adr/0000-template.md): Template for future architectural decision records.

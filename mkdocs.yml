@@ -1,15 +1,22 @@
-site_name: md2script Documentation
-site_description: Open-source, self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, analytics engine, and ISO PDF 1.4 / EPUB 3 / DOCX publisher in pure Rust.
+site_name: md2script
+site_description: Open-source, self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, dramaturgy analytics engine, and pure-Rust ISO PDF 1.4 / EPUB 3 / DOCX publisher.
 docs_dir: docs
 site_dir: site
 
 theme:
   name: material
   language: en
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    repo: fontawesome/brands/github
   palette:
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: amber
+      primary: custom
       accent: amber
       toggle:
         icon: material/brightness-4
@@ -22,44 +29,70 @@ theme:
         icon: material/brightness-7
         name: Switch to dark mode
   features:
+    - content.code.annotate
     - content.code.copy
     - content.tabs.link
     - navigation.footer
     - navigation.indexes
     - navigation.instant
+    - navigation.path
     - navigation.sections
+    - navigation.tabs
     - navigation.top
     - navigation.tracking
     - search.highlight
+    - search.share
     - search.suggest
     - toc.follow
 
+extra_css:
+  - stylesheets/extra.css
+
+plugins:
+  - search
+
 nav:
   - Home: index.md
-  - Getting Started: getting-started.md
-  - Writing & Studio:
-      - Fountain 1.1 & Markdown Syntax: fountain-syntax.md
-      - Studio Workspace & Views: studio-guide.md
-      - Publishing Formats & Production: publishing-and-production.md
-  - Operations & CLI:
-      - CLI Reference: cli-reference.md
-      - Self-Hosting & Security: self-hosting.md
-  - Engineering & Extensibility:
-      - Architecture & Internals: architecture.md
-      - REST, WebSocket & Plugin API: api-and-plugins.md
+  - Tutorials:
+      - Getting Started: tutorials/getting-started.md
+  - Guides:
+      - Studio Workspace & Views: guides/studio-workspace.md
+      - Publishing Formats & Production: guides/publishing-and-production.md
+      - Self-Hosting & Security: guides/self-hosting.md
+      - Writing Studio Plugins: guides/writing-plugins.md
+      - Troubleshooting: guides/troubleshooting.md
+  - Reference:
+      - Fountain 1.1 & Markdown Syntax: reference/fountain-syntax.md
+      - CLI Reference: reference/cli.md
+      - REST, WebSocket & Plugin API: reference/api-and-plugins.md
+      - Configuration & SQLite Schema: reference/configuration-and-storage.md
+  - Explanation & ADRs:
+      - Architecture & Internals: explanation/architecture.md
+      - ADR-0001 Current Architecture: adr/0001-current-architecture.md
+      - ADR-0000 Template: adr/0000-template.md
 
 markdown_extensions:
   - admonition
   - attr_list
+  - def_list
+  - footnotes
   - md_in_html
   - tables
   - toc:
       permalink: true
+  - pymdownx.betterem
+  - pymdownx.caret
   - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
       anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
   - pymdownx.inlinehilite
   - pymdownx.keys
+  - pymdownx.mark
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -67,3 +100,6 @@ markdown_extensions:
           format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde

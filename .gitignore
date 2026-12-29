@@ -1,8 +1,8 @@
 /target
 /site
 /.venv
-/scripts/*.local.*
-/scripts/.workspace/
+/scripts/
+/plugins/
 .DS_Store
 *.pdf
 *.db

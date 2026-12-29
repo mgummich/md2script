@@ -1,14 +1,15 @@
 use crate::crdt::{CrdtDoc, CrdtOp};
 use crate::layout::CustomPdfPage;
 use crate::store::{
-    HydratedCrdtRoom, db_append_crdt_ops, db_checkpoint_crdt_for_disk, db_delete_script_records,
-    db_delete_share, db_delete_user, db_find_user, db_get_snapshot, db_has_any_users,
-    db_hydrate_crdt_room, db_insert_session, db_insert_share, db_insert_snapshot,
-    db_list_shares_for_script, db_list_snapshots, db_load_all_shares, db_load_script_meta,
-    db_load_script_project_summaries, db_load_sessions, db_load_sprints, db_load_users,
-    db_pending_crdt_op_count, db_record_sprint, db_recover_unflushed_manuscript,
-    db_resolve_session, db_resolve_share, db_revoke_session, db_save_script_meta,
-    db_save_sprints_full, db_upsert_user, with_db,
+    HydratedCrdtRoom, ScriptCacheUpdate, WorkspaceScriptIndex, db_append_crdt_ops,
+    db_checkpoint_crdt_for_disk, db_delete_script_records, db_delete_share, db_delete_user,
+    db_find_user, db_get_snapshot, db_has_any_users, db_hydrate_crdt_room, db_insert_session,
+    db_insert_share, db_insert_snapshot, db_list_shares_for_script, db_list_snapshots,
+    db_load_all_shares, db_load_script_meta, db_load_script_project_summaries, db_load_sessions,
+    db_load_sprints, db_load_users, db_load_workspace_script_index, db_pending_crdt_op_count,
+    db_record_sprint, db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share,
+    db_revoke_session, db_save_script_meta, db_save_sprints_full, db_upsert_script_cache_entries,
+    db_upsert_user, with_db,
 };
 use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
@@ -297,7 +298,7 @@ pub async fn create_or_update_user(
     with_db(scripts_dir, move |conn| {
         let password_hash = hash_secret_argon2id(&pw)?;
         let now = Utc::now().to_rfc3339();
-        db_upsert_user(conn, &clean, &password_hash, role, &now)
+        db_upsert_user(conn, &clean, &password_hash, role, &now, true)
     })
     .await
 }
@@ -329,6 +330,7 @@ pub async fn verify_user_credentials(
                     &upgraded_hash,
                     found.role,
                     &found.created_at,
+                    false,
                 );
             }
             Ok(Some(UserSummary {
@@ -708,6 +710,25 @@ pub async fn load_script_project_summaries(
     with_db(scripts_dir, |conn| db_load_script_project_summaries(conn))
         .await
         .unwrap_or_default()
+}
+
+pub async fn load_workspace_script_index(scripts_dir: &Path) -> WorkspaceScriptIndex {
+    with_db(scripts_dir, |conn| db_load_workspace_script_index(conn))
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn upsert_script_cache_entries(
+    scripts_dir: &Path,
+    entries: Vec<ScriptCacheUpdate>,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    with_db(scripts_dir, move |conn| {
+        db_upsert_script_cache_entries(conn, &entries)
+    })
+    .await
 }
 
 pub async fn delete_script_workspace_records(scripts_dir: &Path, slug: &str) -> Result<()> {
