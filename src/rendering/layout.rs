@@ -177,22 +177,27 @@ impl Default for LayoutOptions {
     }
 }
 
+fn is_false_bool(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PositionedRun {
     pub x_pt: f32,
     pub y_pt: f32,
     pub role: String,
     pub spans: Vec<TextSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_line: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false_bool")]
     pub revised: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false_bool")]
     pub highlighted: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size_pt: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify_width_pt: Option<f32>,
 }
 
@@ -233,19 +238,24 @@ impl PositionedRun {
 pub struct LaidOutPage {
     pub page_number: usize,
     pub display_number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paper_tint: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
     pub has_revisions: bool,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
     pub is_title_page: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false_bool")]
     pub is_custom_page: bool,
     #[serde(default)]
     pub font_family: FontFamily,
     pub width_pt: f32,
     pub height_pt: f32,
     pub runs: Vec<PositionedRun>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<PositionedImage>,
 }
 

@@ -1,5 +1,5 @@
 import { renderCorkboard, formatEighthsJs, resolveTagColor, walkOutline } from "./corkboard.js";
-import { renderTimeline } from "./timeline.js";
+import { renderTimeline, syncTimelineActiveLine } from "./timeline.js";
 import { renderAnalyticsDashboard } from "./analytics.js";
 import { renderOverviewGrid } from "./overview.js";
 import { CrdtClientDoc } from "./crdt_client.js";
@@ -84,6 +84,20 @@ const state = {
   parseSeq: 0,
   metaSaveTimer: null,
   autosaveTimer: null,
+  crashStashTimer: null,
+  lastOutlineKey: "",
+  lastTimelineKey: "",
+  hlCache: {
+    lines: [],
+    roles: [],
+    innerByLine: [],
+    fullHtmls: [],
+    classes: [],
+    styles: [],
+    revKey: "",
+    peerKey: "",
+    grammarMode: "off",
+  },
   // Auth
   authToken: localStorage.getItem("md2script-auth-token") || "",
   authUser: localStorage.getItem("md2script-auth-user") || "",
@@ -251,6 +265,23 @@ function getLayoutOptions() {
 }
 
 /* UNIFIED FOUNTAIN LINE CLASSIFIER (SHARED BY SYNTAX HIGHLIGHTER & SCOPED FIND/REPLACE) */
+const TITLE_KEY_RE = /^[A-Za-z][A-Za-z0-9 _-]{0,30}:/;
+const TITLE_TRANS_RE = /^(FADE IN:|.* TO:)$/i;
+const PAGE_BREAK_RE = /^\s*={3,}\s*$/;
+const SECTION_LINE_RE = /^\s*#{1,6}(?!.*#\s*$)/;
+const SYNOPSIS_LINE_RE = /^\s*=(?!=)/;
+const LYRIC_LINE_RE = /^\s*~/;
+const FORCED_SLUG_RE = /^\s*\.[A-Za-z0-9]/;
+const STD_SLUG_RE = /^\s*(INT\.\/EXT\.|INT\/EXT\.?|I\/E\.?|INT\.|EXT\.|EST\.)(\s|$)/i;
+const FORCED_TRANS_RE = /^\s*>/;
+const STD_TRANS_RE = /^[A-Z0-9 '".-]+TO:$/;
+const FORCED_CHAR_RE = /^\s*@/;
+const STD_CHAR_RE = /^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/;
+const HAS_UPPER_RE = /[A-Z]/;
+const PAREN_LINE_RE = /^\s*\(.*\)\s*$/;
+const INLINE_EMPH_RE = /(\*{1,3}[^*\n]+\*{1,3}|_[^_\n]+_)/g;
+const BULK_CRDT_SYNC_THRESHOLD = 4096;
+
 function classifyFountainLines(lines) {
   const roles = new Array(lines.length);
   let inBoneyard = false;
@@ -266,7 +297,7 @@ function classifyFountainLines(lines) {
 
     if (!sawNonBlank && trimmed !== "") {
       sawNonBlank = true;
-      if (!/^[A-Za-z][A-Za-z0-9 _-]{0,30}:/.test(raw) || /^(FADE IN:|.* TO:)$/i.test(trimmed)) {
+      if (!TITLE_KEY_RE.test(raw) || TITLE_TRANS_RE.test(trimmed)) {
         inTitle = false;
       }
     } else if (sawNonBlank && inTitle && trimmed === "") {
@@ -292,35 +323,31 @@ function classifyFountainLines(lines) {
 
     if (inTitle) {
       roles[i] = "title";
-    } else if (/^\s*={3,}\s*$/.test(raw)) {
+    } else if (PAGE_BREAK_RE.test(raw)) {
       inDialogue = false;
       roles[i] = "break";
-    } else if (/^\s*#{1,6}(?!.*#\s*$)/.test(raw)) {
+    } else if (SECTION_LINE_RE.test(raw)) {
       inDialogue = false;
       roles[i] = "section";
-    } else if (/^\s*=(?!=)/.test(raw)) {
+    } else if (SYNOPSIS_LINE_RE.test(raw)) {
       inDialogue = false;
       roles[i] = "synopsis";
-    } else if (/^\s*~/.test(raw)) {
+    } else if (LYRIC_LINE_RE.test(raw)) {
       roles[i] = "lyric";
-    } else if (
-      prevBlank &&
-      (/^\s*\.[A-Za-z0-9]/.test(raw) ||
-        /^\s*(INT\.\/EXT\.|INT\/EXT\.?|I\/E\.?|INT\.|EXT\.|EST\.)(\s|$)/i.test(raw))
-    ) {
+    } else if (prevBlank && (FORCED_SLUG_RE.test(raw) || STD_SLUG_RE.test(raw))) {
       inDialogue = false;
       roles[i] = "slug";
-    } else if (/^\s*>/.test(raw) || (prevBlank && nextBlank && /^[A-Z0-9 '".-]+TO:$/.test(trimmed))) {
+    } else if (FORCED_TRANS_RE.test(raw) || (prevBlank && nextBlank && STD_TRANS_RE.test(trimmed))) {
       inDialogue = false;
       roles[i] = "transition";
     } else if (
       prevBlank &&
       !nextBlank &&
-      (/^\s*@/.test(raw) || (/^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/.test(trimmed) && /[A-Z]/.test(trimmed)))
+      (FORCED_CHAR_RE.test(raw) || (STD_CHAR_RE.test(trimmed) && HAS_UPPER_RE.test(trimmed)))
     ) {
       inDialogue = true;
       roles[i] = "character";
-    } else if (inDialogue && /^\s*\(.*\)\s*$/.test(raw)) {
+    } else if (inDialogue && PAREN_LINE_RE.test(raw)) {
       roles[i] = "paren";
     } else if (inDialogue) {
       roles[i] = "dialogue";
@@ -342,85 +369,117 @@ function sanitizeHexColor(raw) {
   return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s : "#5cc8ff";
 }
 
-/* SYNTAX HIGHLIGHTING + FOCUS MODE + REVISION LINE MARKERS */
+function renderLineRoleInner(raw, role) {
+  if (!raw) return "";
+  switch (role) {
+    case "blank":
+      return escapeHtml(raw);
+    case "boneyard":
+      return `<span class="tok-boneyard">${escapeHtml(raw)}</span>`;
+    case "boneyard_close": {
+      const closeIdx = raw.indexOf("*/");
+      return `<span class="tok-boneyard">${escapeHtml(raw.slice(0, closeIdx + 2))}</span>${highlightInline(raw.slice(closeIdx + 2))}`;
+    }
+    case "title": {
+      const colon = raw.indexOf(":");
+      if (colon > 0 && !raw.startsWith(" ") && !raw.startsWith("\t")) {
+        return `<span class="tok-title-key">${escapeHtml(raw.slice(0, colon + 1))}</span>${highlightInline(raw.slice(colon + 1))}`;
+      }
+      return highlightInline(raw);
+    }
+    case "break":
+      return `<span class="tok-break">${escapeHtml(raw)}</span>`;
+    case "section":
+      return `<span class="tok-section">${escapeHtml(raw)}</span>`;
+    case "synopsis":
+      return `<span class="tok-synopsis">${escapeHtml(raw)}</span>`;
+    case "lyric":
+      return `<span class="tok-lyric">${escapeHtml(raw)}</span>`;
+    case "slug":
+      return `<span class="tok-slug">${escapeHtml(raw)}</span>`;
+    case "transition":
+      return `<span class="tok-trans">${escapeHtml(raw)}</span>`;
+    case "character":
+      return `<span class="tok-char">${escapeHtml(raw)}</span>`;
+    case "paren":
+      return `<span class="tok-paren">${escapeHtml(raw)}</span>`;
+    default:
+      return highlightInline(raw);
+  }
+}
+
+/* INCREMENTAL SYNTAX HIGHLIGHTING + FOCUS MODE + REVISION LINE MARKERS */
 function renderSyntaxHighlight(text, activeLine) {
   const lines = text.split("\n");
+  const n = lines.length;
   const roles = classifyFountainLines(lines);
-  const revSet = new Set(state.laidOut?.changed_lines || []);
-  const peersByLine = new Map();
+  const revList = state.laidOut?.changed_lines || [];
+  const revKey = revList.join(",");
+  const revSet = revList.length ? new Set(revList) : null;
+
+  let peersByLine = null;
+  let peerKey = "";
   for (const pc of state.peerCursors || []) {
     if (pc.client_id !== state.clientId && pc.line >= 1) {
+      if (!peersByLine) peersByLine = new Map();
       const arr = peersByLine.get(pc.line) || [];
       arr.push(pc);
       peersByLine.set(pc.line, arr);
+      peerKey += `${pc.line}:${pc.client_id}:${pc.color}:${pc.username}|`;
     }
   }
-  const htmlParts = new Array(lines.length);
 
-  for (let i = 0; i < lines.length; i++) {
+  const cache = state.hlCache;
+  const oldLines = cache.lines;
+  const oldLen = oldLines.length;
+  const canReuseInner = cache.grammarMode === state.grammarMode && oldLen > 0;
+
+  let linePre = 0;
+  let lineSuf = 0;
+  if (canReuseInner) {
+    const minL = oldLen < n ? oldLen : n;
+    while (linePre < minL && oldLines[linePre] === lines[linePre] && cache.roles[linePre] === roles[linePre]) {
+      linePre++;
+    }
+    const maxSuf = minL - linePre;
+    while (
+      lineSuf < maxSuf &&
+      oldLines[oldLen - 1 - lineSuf] === lines[n - 1 - lineSuf] &&
+      cache.roles[oldLen - 1 - lineSuf] === roles[n - 1 - lineSuf]
+    ) {
+      lineSuf++;
+    }
+  }
+
+  const newInners = new Array(n);
+  const newFullHtmls = new Array(n);
+  const newClasses = new Array(n);
+  const newStyles = new Array(n);
+
+  for (let i = 0; i < n; i++) {
     const ln = i + 1;
     const raw = lines[i];
-    const role = roles[i];
-    let inner = "";
-
-    switch (role) {
-      case "boneyard":
-        inner = `<span class="tok-boneyard">${escapeHtml(raw)}</span>`;
-        break;
-      case "boneyard_close": {
-        const closeIdx = raw.indexOf("*/");
-        inner = `<span class="tok-boneyard">${escapeHtml(raw.slice(0, closeIdx + 2))}</span>${highlightInline(raw.slice(closeIdx + 2))}`;
-        break;
-      }
-      case "title": {
-        const colon = raw.indexOf(":");
-        if (colon > 0 && !raw.startsWith(" ") && !raw.startsWith("\t")) {
-          inner = `<span class="tok-title-key">${escapeHtml(raw.slice(0, colon + 1))}</span>${highlightInline(raw.slice(colon + 1))}`;
-        } else {
-          inner = highlightInline(raw);
-        }
-        break;
-      }
-      case "break":
-        inner = `<span class="tok-break">${escapeHtml(raw)}</span>`;
-        break;
-      case "section":
-        inner = `<span class="tok-section">${escapeHtml(raw)}</span>`;
-        break;
-      case "synopsis":
-        inner = `<span class="tok-synopsis">${escapeHtml(raw)}</span>`;
-        break;
-      case "lyric":
-        inner = `<span class="tok-lyric">${escapeHtml(raw)}</span>`;
-        break;
-      case "slug":
-        inner = `<span class="tok-slug">${escapeHtml(raw)}</span>`;
-        break;
-      case "transition":
-        inner = `<span class="tok-trans">${escapeHtml(raw)}</span>`;
-        break;
-      case "character":
-        inner = `<span class="tok-char">${escapeHtml(raw)}</span>`;
-        break;
-      case "paren":
-        inner = `<span class="tok-paren">${escapeHtml(raw)}</span>`;
-        break;
-      default:
-        inner = highlightInline(raw);
-        break;
+    let inner;
+    if (canReuseInner && i < linePre) {
+      inner = cache.innerByLine[i];
+    } else if (canReuseInner && i >= n - lineSuf) {
+      inner = cache.innerByLine[oldLen - (n - i)];
+    } else {
+      inner = renderLineRoleInner(raw, roles[i]);
     }
+    newInners[i] = inner;
 
     let cls = "hl-line";
     if (ln === activeLine) cls += " active-line";
     else if (Math.abs(ln - activeLine) <= 3) cls += " focus-near";
-    if (revSet.has(ln)) cls += " revised-line";
-    const linePeers = peersByLine.get(ln);
+    if (revSet && revSet.has(ln)) cls += " revised-line";
+
+    let styleVal = "";
     let peerFlags = "";
-    let extraStyle = "";
+    const linePeers = peersByLine?.get(ln);
     if (linePeers?.length) {
       cls += " peer-cursor-line";
-      const safePrimaryCol = sanitizeHexColor(linePeers[0].color);
-      extraStyle = ` style="--peer-col:${safePrimaryCol}"`;
+      styleVal = `--peer-col:${sanitizeHexColor(linePeers[0].color)}`;
       peerFlags = linePeers
         .map(
           (p) =>
@@ -428,38 +487,138 @@ function renderSyntaxHighlight(text, activeLine) {
         )
         .join("");
     }
-    htmlParts[i] = `<span class="${cls}" data-ln="${ln}"${extraStyle}>${inner}${peerFlags}</span>`;
+
+    const suffix = i + 1 < n ? "\n" : n > 1 && raw === "" ? " " : "";
+    newClasses[i] = cls;
+    newStyles[i] = styleVal;
+    newFullHtmls[i] = inner + peerFlags + suffix;
   }
 
-  els.backdrop.innerHTML = htmlParts.join("\n") + (text.endsWith("\n") ? " " : "");
+  const children = els.backdrop.children;
+  const domLen = children.length;
+
+  if (domLen === 0 || domLen !== cache.fullHtmls.length || Math.abs(n - domLen) > 600) {
+    const htmlParts = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const styleAttr = newStyles[i] ? ` style="${newStyles[i]}"` : "";
+      htmlParts[i] = `<span class="${newClasses[i]}"${styleAttr}>${newFullHtmls[i]}</span>`;
+    }
+    els.backdrop.innerHTML = htmlParts.join("");
+  } else {
+    let domPre = 0;
+    const minD = domLen < n ? domLen : n;
+    while (
+      domPre < minD &&
+      cache.fullHtmls[domPre] === newFullHtmls[domPre] &&
+      cache.classes[domPre] === newClasses[domPre] &&
+      cache.styles[domPre] === newStyles[domPre]
+    ) {
+      domPre++;
+    }
+    let domSuf = 0;
+    const maxDSuf = minD - domPre;
+    while (
+      domSuf < maxDSuf &&
+      cache.fullHtmls[domLen - 1 - domSuf] === newFullHtmls[n - 1 - domSuf] &&
+      cache.classes[domLen - 1 - domSuf] === newClasses[n - 1 - domSuf] &&
+      cache.styles[domLen - 1 - domSuf] === newStyles[n - 1 - domSuf]
+    ) {
+      domSuf++;
+    }
+
+    const oldMid = domLen - domPre - domSuf;
+    const newMid = n - domPre - domSuf;
+    const sharedMid = oldMid < newMid ? oldMid : newMid;
+
+    for (let k = 0; k < sharedMid; k++) {
+      const idx = domPre + k;
+      const el = children[idx];
+      if (cache.classes[idx] !== newClasses[idx]) el.className = newClasses[idx];
+      if (cache.styles[idx] !== newStyles[idx]) {
+        if (newStyles[idx]) el.setAttribute("style", newStyles[idx]);
+        else el.removeAttribute("style");
+      }
+      if (cache.fullHtmls[idx] !== newFullHtmls[idx]) el.innerHTML = newFullHtmls[idx];
+    }
+
+    if (newMid > oldMid) {
+      const frag = document.createDocumentFragment();
+      for (let k = sharedMid; k < newMid; k++) {
+        const idx = domPre + k;
+        const sp = document.createElement("span");
+        sp.className = newClasses[idx];
+        if (newStyles[idx]) sp.setAttribute("style", newStyles[idx]);
+        sp.innerHTML = newFullHtmls[idx];
+        frag.appendChild(sp);
+      }
+      els.backdrop.insertBefore(frag, children[domPre + sharedMid] || null);
+    } else if (oldMid > newMid) {
+      const toRemove = oldMid - newMid;
+      const removeAt = domPre + sharedMid;
+      for (let r = 0; r < toRemove; r++) {
+        children[removeAt]?.remove();
+      }
+    }
+  }
+
+  state.hlCache = {
+    lines,
+    roles,
+    innerByLine: newInners,
+    fullHtmls: newFullHtmls,
+    classes: newClasses,
+    styles: newStyles,
+    revKey,
+    peerKey,
+    grammarMode: state.grammarMode,
+  };
 }
 
 function highlightInline(raw) {
   if (!raw) return "";
   let out = "";
-  let i = 0;
-  while (i < raw.length) {
-    if (raw[i] === "/" && raw[i + 1] === "*") {
-      const end = raw.indexOf("*/", i + 2);
-      if (end === -1) {
-        out += `<span class="tok-boneyard">${escapeHtml(raw.slice(i))}</span>`;
-        return out;
+  if (!raw.includes("/*") && !raw.includes("[[")) {
+    out = escapeHtml(raw);
+  } else {
+    let i = 0;
+    while (i < raw.length) {
+      const nextBone = raw.indexOf("/*", i);
+      const nextNote = raw.indexOf("[[", i);
+      let nextSpecial = -1;
+      let isBone = false;
+      if (nextBone !== -1 && (nextNote === -1 || nextBone <= nextNote)) {
+        nextSpecial = nextBone;
+        isBone = true;
+      } else if (nextNote !== -1) {
+        nextSpecial = nextNote;
       }
-      out += `<span class="tok-boneyard">${escapeHtml(raw.slice(i, end + 2))}</span>`;
-      i = end + 2;
-      continue;
+      if (nextSpecial === -1) {
+        out += escapeHtml(raw.slice(i));
+        break;
+      }
+      if (nextSpecial > i) {
+        out += escapeHtml(raw.slice(i, nextSpecial));
+      }
+      if (isBone) {
+        const end = raw.indexOf("*/", nextSpecial + 2);
+        if (end === -1) {
+          out += `<span class="tok-boneyard">${escapeHtml(raw.slice(nextSpecial))}</span>`;
+          break;
+        }
+        out += `<span class="tok-boneyard">${escapeHtml(raw.slice(nextSpecial, end + 2))}</span>`;
+        i = end + 2;
+      } else {
+        const end = raw.indexOf("]]", nextSpecial + 2);
+        const sliceEnd = end === -1 ? raw.length : end + 2;
+        out += `<span class="tok-note">${escapeHtml(raw.slice(nextSpecial, sliceEnd))}</span>`;
+        i = sliceEnd;
+      }
     }
-    if (raw[i] === "[" && raw[i + 1] === "[") {
-      const end = raw.indexOf("]]", i + 2);
-      const sliceEnd = end === -1 ? raw.length : end + 2;
-      out += `<span class="tok-note">${escapeHtml(raw.slice(i, sliceEnd))}</span>`;
-      i = sliceEnd;
-      continue;
-    }
-    out += escapeHtml(raw[i]);
-    i++;
   }
-  let formatted = out.replace(/(\*{1,3}[^*\n]+\*{1,3}|_[^_\n]+_)/g, '<span class="tok-emph">$1</span>');
+  let formatted =
+    out.includes("*") || out.includes("_")
+      ? out.replace(INLINE_EMPH_RE, '<span class="tok-emph">$1</span>')
+      : out;
   if (state.grammarMode !== "off") {
     formatted = applyGrammarPosHighlight(formatted, state.grammarMode);
   }
@@ -636,7 +795,7 @@ function updateAutocomplete() {
   state.acIndex = 0;
   state.acReplaceRange = [lineStart, pos];
 
-  const lineSpan = els.backdrop.querySelector(`.hl-line[data-ln="${state.activeLine}"]`);
+  const lineSpan = els.backdrop.children[state.activeLine - 1];
   const topPx = lineSpan
     ? Math.min(els.editorStage.clientHeight - 160, Math.max(24, lineSpan.offsetTop - els.editor.scrollTop + 24))
     : 44;
@@ -682,8 +841,28 @@ function hideAutocomplete() {
 /* PARSE & ANALYZE VIA RUST ENGINE */
 function scheduleParse(immediate = false) {
   clearTimeout(state.parseTimer);
-  if (immediate) runParse();
-  else state.parseTimer = setTimeout(runParse, 85);
+  if (immediate) {
+    runParse();
+  } else {
+    const len = els.editor.value.length;
+    const delayMs = len > 80000 ? 150 : len > 25000 ? 110 : 85;
+    state.parseTimer = setTimeout(runParse, delayMs);
+  }
+}
+
+function computeOutlineFingerprint(nodes, filterQuery) {
+  const parts = [filterQuery || ""];
+  const visit = (list) => {
+    for (let i = 0; i < (list?.length || 0); i++) {
+      const n = list[i];
+      parts.push(
+        `${n.kind}:${n.depth}:${n.line}:${n.end_line}:${n.page}:${n.eighths}:${n.omitted ? 1 : 0}:${n.scene_number || ""}:${n.color || ""}:${n.title}:${(n.synopses || []).join("~")}:${(n.storylines || []).join(",")}:${(n.characters || []).slice(0, 4).join(",")}`
+      );
+      if (n.children?.length) visit(n.children);
+    }
+  };
+  visit(nodes);
+  return parts.join("|");
 }
 
 async function runParse() {
@@ -691,6 +870,7 @@ async function runParse() {
   const content = els.editor.value;
   const options = getLayoutOptions();
   const characterGroups = state.meta.character_groups || {};
+  const includeGrammar = state.grammarMode !== "off";
   const t0 = performance.now();
   try {
     let data = null;
@@ -703,7 +883,9 @@ async function runParse() {
         content,
         options,
         character_groups: characterGroups,
+        include_grammar: includeGrammar,
       });
+      if (data?.__superseded || seq !== state.parseSeq) return;
     }
 
     // Fallback or server-side snapshot diff path:
@@ -717,6 +899,7 @@ async function runParse() {
           script_id: state.currentId,
           compare_snapshot_id: state.compareSnapshotId,
           character_groups: characterGroups,
+          include_grammar: includeGrammar,
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -748,16 +931,33 @@ async function runParse() {
       state.sidesFilter.only_scenes.length > 0;
     els.sidesActivePill.classList.toggle("hidden", !hasSides);
 
-    renderSyntaxHighlight(content, state.activeLine);
+    const nextRevKey = (data.changed_lines || []).join(",");
+    if (nextRevKey !== state.hlCache.revKey) {
+      renderSyntaxHighlight(content, state.activeLine);
+    }
     renderGrammarBar();
     renderPreviewPages(data);
-    renderOutlineTree(data.outline);
+
+    const outlineFp = computeOutlineFingerprint(data.outline, els.outlineFilter.value.trim().toLowerCase());
+    if (outlineFp !== state.lastOutlineKey) {
+      state.lastOutlineKey = outlineFp;
+      renderOutlineTree(data.outline);
+    } else {
+      syncOutlineActiveLine(state.activeLine);
+    }
+
     renderCastQuickbar(st.characters);
     renderReviewsPanel();
     updateActiveSceneIndicator();
 
     if (state.showTimeline) {
-      renderTimeline(els.timelineDock, data, state.activeLine, jumpToLineAndPreview);
+      const tlKey = `${st.page_count}#${outlineFp}`;
+      if (tlKey !== state.lastTimelineKey) {
+        state.lastTimelineKey = tlKey;
+        renderTimeline(els.timelineDock, data, state.activeLine, jumpToLineAndPreview);
+      } else {
+        syncTimelineActiveLine(els.timelineDock, state.activeLine);
+      }
     }
     if (state.layoutView === "overview") {
       mountOverview();
@@ -905,6 +1105,7 @@ function syncVirtualizedPreviewPages() {
       vp.mounted.delete(mountedIdx);
     }
   }
+  updatePreviewPageIndicator();
 }
 
 function renderPreviewPages(laid) {
@@ -944,14 +1145,22 @@ function renderPreviewPages(laid) {
 }
 
 function updatePreviewPageIndicator() {
-  if (!state.laidOut) return;
-  const shells = els.previewPages.querySelectorAll(".page-shell");
-  if (!shells.length) return;
+  const vp = state.virtualPreview;
+  if (!state.laidOut || !vp.shells.length) return;
+  const shells = vp.shells;
   const mid = els.previewScroll.scrollTop + els.previewScroll.clientHeight * 0.33;
+  let lo = 0;
+  let hi = shells.length - 1;
   let cur = 0;
-  shells.forEach((sh, i) => {
-    if (sh.offsetTop <= mid) cur = i;
-  });
+  while (lo <= hi) {
+    const m = (lo + hi) >>> 1;
+    if (shells[m].offsetTop <= mid) {
+      cur = m;
+      lo = m + 1;
+    } else {
+      hi = m - 1;
+    }
+  }
   const pg = state.laidOut.pages[cur];
   els.previewPageIndicator.textContent = pg?.is_title_page
     ? `Title (1/${shells.length})`
@@ -1025,6 +1234,8 @@ function buildOutlineNodeEl(node, idx, siblings, q) {
   if (node.kind === "section") {
     const head = document.createElement("div");
     head.className = `outline-section-header${isActive && !node.children?.some((c) => state.activeLine >= c.line && state.activeLine <= c.end_line) ? " active" : ""}`;
+    head.dataset.line = String(node.line);
+    head.dataset.endLine = String(node.end_line);
     head.innerHTML = `
       <span class="outline-section-title">⠿ ${"#".repeat(Math.min(node.depth, 3))} ${escapeHtml(node.title)}</span>
       <span class="node-right-controls">
@@ -1056,6 +1267,8 @@ function buildOutlineNodeEl(node, idx, siblings, q) {
   } else {
     const card = document.createElement("div");
     card.className = `outline-scene${isActive ? " active" : ""}`;
+    card.dataset.line = String(node.line);
+    card.dataset.endLine = String(node.end_line);
     const borderCol = resolveTagColor(node.color);
     if (borderCol) card.style.borderLeft = `3px solid ${borderCol}`;
 
@@ -1093,6 +1306,23 @@ function buildOutlineNodeEl(node, idx, siblings, q) {
     wrap.appendChild(card);
   }
   return wrap;
+}
+
+function syncOutlineActiveLine(activeLine) {
+  const scenes = els.outlineTree.querySelectorAll(".outline-scene[data-line]");
+  for (let i = 0; i < scenes.length; i++) {
+    const el = scenes[i];
+    const hit = activeLine >= Number(el.dataset.line) && activeLine <= Number(el.dataset.endLine);
+    el.classList.toggle("active", hit);
+  }
+  const sections = els.outlineTree.querySelectorAll(".outline-section-header[data-line]");
+  for (let i = 0; i < sections.length; i++) {
+    const head = sections[i];
+    const inRange = activeLine >= Number(head.dataset.line) && activeLine <= Number(head.dataset.endLine);
+    const childBox = head.nextElementSibling;
+    const childActive = inRange && Boolean(childBox?.classList.contains("outline-children") && childBox.querySelector(".active"));
+    head.classList.toggle("active", inRange && !childActive);
+  }
 }
 
 /* FOUNTAIN AST BLOCK MUTATIONS FOR CORKBOARD & OUTLINE */
@@ -1384,7 +1614,7 @@ function jumpToLineAndPreview(lineNo, pageNo) {
   state.activeLine = clamped;
   renderSyntaxHighlight(els.editor.value, clamped);
 
-  const lineSpan = els.backdrop.querySelector(`.hl-line[data-ln="${clamped}"]`);
+  const lineSpan = els.backdrop.children[clamped - 1];
   if (lineSpan) {
     const t = Math.max(0, lineSpan.offsetTop - els.editor.clientHeight * 0.35);
     els.editor.scrollTop = t;
@@ -1422,16 +1652,25 @@ function jumpToLineAndPreview(lineNo, pageNo) {
 function applyActiveLineClasses(prevLine, nextLine) {
   const children = els.backdrop.children;
   if (!children || children.length === 0) return false;
+  const cachedClasses = state.hlCache.classes;
   const clearBand = (center) => {
     for (let d = -3; d <= 3; d++) {
-      const el = children[center - 1 + d];
-      if (el) el.classList.remove("active-line", "focus-near");
+      const idx = center - 1 + d;
+      const el = children[idx];
+      if (el) {
+        el.classList.remove("active-line", "focus-near");
+        if (idx >= 0 && idx < cachedClasses.length) cachedClasses[idx] = el.className;
+      }
     }
   };
   clearBand(prevLine);
   for (let d = -3; d <= 3; d++) {
-    const el = children[nextLine - 1 + d];
-    if (el) el.classList.add(d === 0 ? "active-line" : "focus-near");
+    const idx = nextLine - 1 + d;
+    const el = children[idx];
+    if (el) {
+      el.classList.add(d === 0 ? "active-line" : "focus-near");
+      if (idx >= 0 && idx < cachedClasses.length) cachedClasses[idx] = el.className;
+    }
   }
   return true;
 }
@@ -1460,9 +1699,9 @@ function updateCursorStatus(arg) {
       renderSyntaxHighlight(val, ln);
     }
     updateActiveSceneIndicator();
-    if (state.laidOut) renderOutlineTree(state.laidOut.outline);
+    if (state.laidOut) syncOutlineActiveLine(ln);
     if (state.showTimeline && state.laidOut) {
-      renderTimeline(els.timelineDock, state.laidOut, ln, jumpToLineAndPreview);
+      syncTimelineActiveLine(els.timelineDock, ln);
     }
     if (document.getElementById("opt-typewriter").checked) {
       const lineSpan = els.backdrop.children[ln - 1];
@@ -1535,13 +1774,21 @@ function performRedo() {
   onEditorMutated(true);
 }
 
-function stashCrashDraftAndScheduleAutosave() {
+function flushCrashDraftNow() {
+  clearTimeout(state.crashStashTimer);
+  state.crashStashTimer = null;
+  if (!state.dirty) return;
   try {
     localStorage.setItem(
       `md2script-draft:${state.currentId}`,
       JSON.stringify({ content: els.editor.value, ts: Date.now() })
     );
   } catch (_) {}
+}
+
+function stashCrashDraftAndScheduleAutosave() {
+  clearTimeout(state.crashStashTimer);
+  state.crashStashTimer = setTimeout(flushCrashDraftNow, 500);
 
   clearTimeout(state.autosaveTimer);
   const autoOn = document.getElementById("opt-autosave")?.checked;
@@ -1663,7 +1910,7 @@ function selectFindMatch(delta) {
   els.editor.focus();
   els.editor.setSelectionRange(hit.start, hit.end);
   updateCursorStatus();
-  const lineSpan = els.backdrop.querySelector(`.hl-line[data-ln="${state.activeLine}"]`);
+  const lineSpan = els.backdrop.children[state.activeLine - 1];
   if (lineSpan) {
     const t = Math.max(0, lineSpan.offsetTop - els.editor.clientHeight * 0.35);
     els.editor.scrollTop = t;
@@ -1708,7 +1955,29 @@ function openFindBar(focusReplace = false) {
 }
 
 function emitCrdtDeltaForCurrentText() {
-  const ops = state.crdt.localEditToText(state.clientId, els.editor.value);
+  const val = els.editor.value;
+  // Bulk pastes or multi-thousand-character replacements sync in O(N) via `content_sync`
+  // instead of flooding the WebSocket and main thread with hundreds of thousands of per-char ops.
+  if (state.crdt.estimateDeltaSize(val) > BULK_CRDT_SYNC_THRESHOLD) {
+    state.crdt.fromInitialText(val);
+    state.crdt.drainOfflineOps();
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.crdt.pendingFullSync = null;
+      state.ws.send(
+        JSON.stringify({
+          type: "content_sync",
+          sender: state.clientId,
+          base_revision: state.wsRevision,
+          content: val,
+        })
+      );
+    } else {
+      state.crdt.pendingFullSync = val;
+    }
+    return;
+  }
+
+  const ops = state.crdt.localEditToText(state.clientId, val);
   if (!ops.length) return;
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     state.ws.send(
@@ -2133,9 +2402,21 @@ function connectWsRoom(scriptId) {
           state.wsRevision = msg.revision || 1;
           state.peerCursors = (msg.cursors || []).filter((c) => c.client_id !== state.clientId);
           if (msg.crdt_state) {
+            const pendingFull = state.crdt.pendingFullSync;
             const queued = state.crdt.drainOfflineOps();
             state.crdt.loadSnapshot(msg.crdt_state);
-            if (queued.length) {
+            if (pendingFull !== null) {
+              state.crdt.pendingFullSync = null;
+              state.crdt.fromInitialText(pendingFull);
+              ws.send(
+                JSON.stringify({
+                  type: "content_sync",
+                  sender: state.clientId,
+                  base_revision: state.wsRevision,
+                  content: pendingFull,
+                })
+              );
+            } else if (queued.length) {
               state.crdt.applyOps(queued);
               ws.send(JSON.stringify({ type: "crdt_ops", sender: state.clientId, ops: queued }));
               state.suppressWsBroadcast = true;
@@ -2494,7 +2775,6 @@ function bindEvents() {
     if (run) jumpToLineAndPreview(Number(run.dataset.line));
   });
   els.previewScroll.addEventListener("scroll", () => {
-    updatePreviewPageIndicator();
     if (!state.virtualPreview.rafPending) {
       state.virtualPreview.rafPending = true;
       requestAnimationFrame(syncVirtualizedPreviewPages);
@@ -2564,7 +2844,11 @@ function bindEvents() {
   document.getElementById("grammar-mode-select").addEventListener("change", (e) => {
     state.grammarMode = e.target.value;
     renderSyntaxHighlight(els.editor.value, state.activeLine);
-    renderGrammarBar();
+    if (state.grammarMode !== "off" && !state.grammar) {
+      scheduleParse(true);
+    } else {
+      renderGrammarBar();
+    }
   });
   document.getElementById("btn-open-names").addEventListener("click", actions.openNames);
   document.getElementById("btn-open-rename").addEventListener("click", actions.openRename);
@@ -2650,7 +2934,13 @@ function bindEvents() {
 
   // Outline quick actions
   els.outlineFilter.addEventListener("input", () => {
-    if (state.laidOut) renderOutlineTree(state.laidOut.outline);
+    if (state.laidOut) {
+      state.lastOutlineKey = computeOutlineFingerprint(
+        state.laidOut.outline,
+        els.outlineFilter.value.trim().toLowerCase()
+      );
+      renderOutlineTree(state.laidOut.outline);
+    }
   });
   document.getElementById("btn-struct-add-act").addEventListener("click", () => {
     updateEditorContent(`${els.editor.value.trimEnd()}\n\n# New Act\n= Act synopsis...\n`, true);
@@ -2794,6 +3084,8 @@ function bindEvents() {
     if (file) await importOrMeltFile(file);
     e.target.value = "";
   });
+
+  window.addEventListener("pagehide", flushCrashDraftNow);
 
   // Global keyboard shortcuts
   document.addEventListener("keydown", (e) => {

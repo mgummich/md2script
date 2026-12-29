@@ -11,11 +11,18 @@ pub fn normalize_newlines(input: &str) -> Cow<'_, str> {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TextSpan {
     pub text: String,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub underline: bool,
 }
 
@@ -492,15 +499,32 @@ fn clean_action_line(raw: &str) -> String {
 fn preprocess_boneyard_and_notes(
     input: &str,
 ) -> (Vec<SourceLine>, Vec<InlineNote>, Vec<Diagnostic>) {
+    // Fast path when neither boneyards nor inline notes appear anywhere in the document.
+    if !input.contains("/*") && !input.contains("[[") {
+        let source_lines = input
+            .split('\n')
+            .enumerate()
+            .map(|(i, raw)| SourceLine {
+                no: i + 1,
+                raw: raw.to_string(),
+                two_space_blank: raw.len() >= 2 && raw.bytes().all(|b| b == b' '),
+            })
+            .collect();
+        return (source_lines, Vec::new(), Vec::new());
+    }
+
     let mut diagnostics = Vec::new();
     let mut notes = Vec::new();
 
-    // Pass 1: character scan keeping track of line number, stripping boneyard & notes,
+    // Pass 1: line-aware scan keeping track of line number, stripping boneyard & notes,
     // and remembering which lines originally had content ONLY from boneyard/notes so they vanish cleanly.
     let raw_lines: Vec<&str> = input.split('\n').collect();
     let mut line_had_non_meta = vec![false; raw_lines.len()];
     let mut line_had_meta = vec![false; raw_lines.len()];
-    let mut cleaned_per_line: Vec<String> = vec![String::new(); raw_lines.len()];
+    let mut cleaned_per_line: Vec<String> = raw_lines
+        .iter()
+        .map(|l| String::with_capacity(l.len()))
+        .collect();
 
     let bytes = input.as_bytes();
     let mut idx = 0;
@@ -857,6 +881,14 @@ fn try_parse_character(ltrimmed: &str) -> Option<(String, String, Option<String>
 
 /// Tokenize Fountain inline emphasis: `***bold italic***`, `**bold**`, `*italic*`, `_underline_`, and `\` escapes.
 pub fn parse_inline_spans(text: &str) -> Vec<TextSpan> {
+    if !text.bytes().any(|b| matches!(b, b'*' | b'_' | b'\\')) {
+        return vec![TextSpan {
+            text: text.to_string(),
+            bold: false,
+            italic: false,
+            underline: false,
+        }];
+    }
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut spans: Vec<TextSpan> = Vec::new();

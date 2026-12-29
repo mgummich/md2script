@@ -3,14 +3,15 @@ use crate::layout::CustomPdfPage;
 pub use crate::store::{FtsScriptSyncEntry, WorkspaceSearchHit};
 use crate::store::{
     HydratedCrdtRoom, ScriptCacheUpdate, WorkspaceScriptIndex, db_append_crdt_ops,
-    db_checkpoint_crdt_for_disk, db_delete_script_records, db_delete_share, db_delete_user,
-    db_find_user, db_get_snapshot, db_has_any_users, db_hydrate_crdt_room, db_insert_session,
-    db_insert_share, db_insert_snapshot, db_list_shares_for_script, db_list_snapshots,
-    db_load_all_shares, db_load_script_meta, db_load_script_project_summaries, db_load_sessions,
-    db_load_sprints, db_load_users, db_load_workspace_script_index, db_pending_crdt_op_count,
-    db_record_sprint, db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share,
-    db_revoke_session, db_save_script_meta, db_save_sprints_full, db_search_workspace,
-    db_sync_fts_scripts, db_upsert_script_cache_entries, db_upsert_user, with_db,
+    db_checkpoint_crdt_for_disk, db_checkpoint_unflushed_crdt, db_delete_script_records,
+    db_delete_share, db_delete_user, db_find_user, db_get_snapshot, db_has_any_users,
+    db_hydrate_crdt_room, db_insert_session, db_insert_share, db_insert_snapshot,
+    db_list_shares_for_script, db_list_snapshots, db_load_all_shares, db_load_script_meta,
+    db_load_script_project_summaries, db_load_sessions, db_load_sprints, db_load_users,
+    db_load_workspace_script_index, db_pending_crdt_op_count, db_record_sprint,
+    db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share, db_revoke_session,
+    db_save_script_meta, db_save_sprints_full, db_search_workspace, db_sync_fts_scripts,
+    db_upsert_script_cache_entries, db_upsert_user, with_db,
 };
 use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
@@ -872,6 +873,26 @@ pub async fn append_crdt_journal_ops(
     let snd = sender.to_string();
     with_db(scripts_dir, move |conn| {
         db_append_crdt_ops(conn, &sid, revision, &snd, &ops, &current_crdt)
+    })
+    .await
+}
+
+pub async fn checkpoint_unflushed_crdt(
+    scripts_dir: &Path,
+    script_id: &str,
+    revision: u64,
+    crdt: CrdtDoc,
+) -> Result<()> {
+    let sid = script_id.to_string();
+    let disk_fallback =
+        match tokio::fs::read_to_string(scripts_dir.join(format!("{}.fountain", sid))).await {
+            Ok(s) => Some(s),
+            Err(_) => tokio::fs::read_to_string(scripts_dir.join(format!("{}.md", sid)))
+                .await
+                .ok(),
+        };
+    with_db(scripts_dir, move |conn| {
+        db_checkpoint_unflushed_crdt(conn, &sid, revision, &crdt, disk_fallback.as_deref())
     })
     .await
 }

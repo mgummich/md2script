@@ -1,7 +1,8 @@
 # Standardized developer interface for md2script
+RUSTUP_BIN := $(shell if [ -x /opt/homebrew/opt/rustup/bin/cargo ]; then echo /opt/homebrew/opt/rustup/bin/; elif [ -x "$(HOME)/.cargo/bin/cargo" ]; then echo "$(HOME)/.cargo/bin/"; fi)
 CARGO ?= cargo
-RUSTC_WASM ?= rustc
-CARGO_WASM ?= $(CARGO)
+RUSTC_WASM ?= $(RUSTUP_BIN)rustc
+CARGO_WASM ?= $(RUSTUP_BIN)cargo
 CARGO_FLAGS ?=
 WEB_DIR ?= src/web
 

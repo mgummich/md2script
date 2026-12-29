@@ -508,7 +508,7 @@ body.has-timeline .workspace {
   letter-spacing: 0; tab-size: 4; white-space: pre-wrap; overflow-wrap: break-word;
   overflow-y: auto; overflow-x: hidden;
 }
-.editor-backdrop { pointer-events: none; color: var(--text-main); z-index: 1; }
+.editor-backdrop { pointer-events: none; color: var(--text-main); z-index: 1; counter-reset: editor-ln; }
 .editor-textarea { z-index: 2; background: transparent; color: transparent; caret-color: var(--accent); resize: none; }
 .editor-textarea:focus { outline: none; }
 .editor-textarea::selection { background: rgba(229, 169, 60, 0.28); color: transparent; }
@@ -518,9 +518,9 @@ body.has-timeline .workspace {
 .editor-stage.focus-mode .hl-line.focus-near,
 .editor-stage.focus-mode .hl-line.active-line { opacity: 1; }
 
-.hl-line { position: relative; }
+.hl-line { position: relative; counter-increment: editor-ln; }
 .hl-line::before {
-  content: attr(data-ln);
+  content: counter(editor-ln);
   position: absolute; left: -46px; width: 34px; text-align: right;
   color: var(--text-dim); font-size: 11px; opacity: 0.7; user-select: none;
 }
@@ -649,6 +649,8 @@ body.has-timeline .workspace {
 .cork-act-syn { color: var(--text-muted); font-size: 12px; font-style: italic; }
 .cork-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 14px; }
 .index-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 260px 185px;
   background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 8px;
   padding: 11px; display: flex; flex-direction: column; gap: 8px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22); transition: transform 0.12s, border-color 0.12s;
@@ -792,6 +794,8 @@ body.has-timeline .workspace {
   gap: 18px;
 }
 .ov-page-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 168px 250px;
   display: flex;
   flex-direction: column;
   gap: 6px;

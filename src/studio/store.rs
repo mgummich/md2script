@@ -1541,6 +1541,42 @@ fn write_checkpoint_and_truncate_tx(
     Ok(())
 }
 
+fn checkpoint_unflushed_tx(
+    tx: &Transaction<'_>,
+    script_id: &str,
+    revision: u64,
+    current_crdt: &CrdtDoc,
+    disk_fallback: Option<&str>,
+) -> Result<()> {
+    // Preserve the original disk_sha256 & base_content so external disk edits remain detectable
+    // until the manuscript file itself is flushed to disk.
+    let existing_disk: Option<(String, String)> = tx
+        .query_row(
+            "SELECT disk_sha256, base_content FROM crdt_checkpoints WHERE script_id = ?1",
+            params![script_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (disk_sha, base_txt) = match existing_disk {
+        Some(pair) => pair,
+        None => {
+            let fallback = disk_fallback
+                .map(str::to_string)
+                .unwrap_or_else(|| current_crdt.text());
+            (sha256_hex(&fallback), fallback)
+        }
+    };
+    write_checkpoint_and_truncate_tx(
+        tx,
+        script_id,
+        revision,
+        &disk_sha,
+        &base_txt,
+        current_crdt,
+        true,
+    )
+}
+
 /// Append a delta batch of CRDT operations to the WAL journal. When the uncompacted
 /// operation count reaches `CRDT_COMPACT_OP_THRESHOLD`, automatically fold into
 /// `crdt_checkpoints` inside the same ACID transaction.
@@ -1555,6 +1591,15 @@ pub(crate) fn db_append_crdt_ops(
     if ops.is_empty() {
         return Ok(false);
     }
+    // Fast path for large batches: fold directly into `crdt_checkpoints` without first writing
+    // and immediately deleting a multi-megabyte `crdt_op_log` row.
+    if ops.len() as i64 >= CRDT_COMPACT_OP_THRESHOLD {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        checkpoint_unflushed_tx(&tx, script_id, revision, current_crdt_for_compaction, None)?;
+        tx.commit()?;
+        return Ok(true);
+    }
+
     let ops_json = serde_json::to_string(ops)?;
     let now_unix = Utc::now().timestamp().max(0);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1578,26 +1623,7 @@ pub(crate) fn db_append_crdt_ops(
     )?;
 
     let compacted = if pending_ops >= CRDT_COMPACT_OP_THRESHOLD {
-        // Preserve the original disk_sha256 & base_content so external disk edits remain detectable
-        // until the manuscript file itself is flushed to disk.
-        let existing_disk: Option<(String, String)> = tx
-            .query_row(
-                "SELECT disk_sha256, base_content FROM crdt_checkpoints WHERE script_id = ?1",
-                params![script_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let text = current_crdt_for_compaction.text();
-        let (disk_sha, base_txt) = existing_disk.unwrap_or_else(|| (sha256_hex(&text), text));
-        write_checkpoint_and_truncate_tx(
-            &tx,
-            script_id,
-            revision,
-            &disk_sha,
-            &base_txt,
-            current_crdt_for_compaction,
-            true,
-        )?;
+        checkpoint_unflushed_tx(&tx, script_id, revision, current_crdt_for_compaction, None)?;
         true
     } else {
         false
@@ -1605,6 +1631,21 @@ pub(crate) fn db_append_crdt_ops(
 
     tx.commit()?;
     Ok(compacted)
+}
+
+/// Write an unflushed CRDT checkpoint directly (used for bulk `content_sync` pastes/merges)
+/// without generating hundreds of thousands of per-character journal rows.
+pub(crate) fn db_checkpoint_unflushed_crdt(
+    conn: &mut Connection,
+    script_id: &str,
+    revision: u64,
+    current_crdt: &CrdtDoc,
+    disk_fallback: Option<&str>,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    checkpoint_unflushed_tx(&tx, script_id, revision, current_crdt, disk_fallback)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Checkpoint the CRDT state and truncate `crdt_op_log` after `disk_content` has been

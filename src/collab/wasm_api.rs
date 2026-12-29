@@ -12,6 +12,10 @@ thread_local! {
     static WASM_OUT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+fn default_include_grammar() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct WasmParseInput {
     content: String,
@@ -19,6 +23,8 @@ struct WasmParseInput {
     options: LayoutOptions,
     #[serde(default)]
     character_groups: HashMap<String, String>,
+    #[serde(default = "default_include_grammar")]
+    include_grammar: bool,
 }
 
 #[derive(Serialize)]
@@ -107,11 +113,11 @@ pub unsafe extern "C" fn wasm_parse(ptr: *const u8, len: usize) -> usize {
     let doc = parse_fountain(&req.content);
     let laid = layout_script_with_changed_set(&doc, req.options, &HashSet::new());
     let analytics = analyze_script(&doc, &laid, &req.character_groups);
-    let grammar = analyze_grammar(&req.content);
+    let grammar = req.include_grammar.then(|| analyze_grammar(&req.content));
     let out = WasmParseOutput {
         laid_out: laid,
         analytics,
-        grammar: Some(grammar),
+        grammar,
     };
     serde_json::to_vec(&out).map(set_out_buf).unwrap_or(0)
 }

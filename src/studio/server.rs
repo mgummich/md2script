@@ -22,14 +22,15 @@ use crate::templates::{FEATURE_FILM_TEMPLATE, ScriptTemplate, builtin_templates}
 use crate::workspace::{
     PluginDescriptor, ScriptWorkspaceMeta, ShareAccessResult, ShareLink, SnapshotRecord,
     SnapshotSummary, SprintEntry, SprintTracker, UserRole, UserSummary, append_crdt_journal_ops,
-    checkpoint_crdt_for_disk, create_or_update_user, create_persisted_session,
-    create_share_link_with_options, create_snapshot, delete_script_workspace_records,
-    delete_share_link, delete_user, get_snapshot, has_any_users, hydrate_crdt_room, list_plugins,
-    list_share_links_for_script, list_snapshots, list_users, load_script_meta, load_sprints,
-    load_workspace_script_index, record_sprint_session, recover_unflushed_manuscript,
-    resolve_persisted_session, revoke_persisted_session, save_script_meta, search_workspace,
-    spawn_file_watcher, sync_fts_scripts, three_way_merge_lines, upsert_script_cache_entries,
-    verify_share_link_access, verify_user_credentials,
+    checkpoint_crdt_for_disk, checkpoint_unflushed_crdt, create_or_update_user,
+    create_persisted_session, create_share_link_with_options, create_snapshot,
+    delete_script_workspace_records, delete_share_link, delete_user, get_snapshot, has_any_users,
+    hydrate_crdt_room, list_plugins, list_share_links_for_script, list_snapshots, list_users,
+    load_script_meta, load_sprints, load_workspace_script_index, record_sprint_session,
+    recover_unflushed_manuscript, resolve_persisted_session, revoke_persisted_session,
+    save_script_meta, search_workspace, spawn_file_watcher, sync_fts_scripts,
+    three_way_merge_lines, upsert_script_cache_entries, verify_share_link_access,
+    verify_user_credentials,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -280,6 +281,10 @@ fn percent_encode_component(raw: &str) -> String {
     out
 }
 
+fn default_parse_include_grammar() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ParseRequest {
     pub content: String,
@@ -290,6 +295,8 @@ pub struct ParseRequest {
     pub compare_snapshot_id: Option<String>,
     #[serde(default)]
     pub character_groups: HashMap<String, String>,
+    #[serde(default = "default_parse_include_grammar")]
+    pub include_grammar: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1581,11 +1588,11 @@ async fn api_parse(
     )
     .await;
     let analytics = analyze_script(&doc, &laid, &groups);
-    let grammar = analyze_grammar(&req.content);
+    let grammar = req.include_grammar.then(|| analyze_grammar(&req.content));
     Json(ParseResponse {
         laid_out: laid,
         analytics,
-        grammar: Some(grammar),
+        grammar,
     })
 }
 
@@ -2437,10 +2444,9 @@ async fn handle_ws_client(
                                                     incoming_content
                                                 }
                                             };
-                                            let delta_ops = room.crdt.local_edit_to_text(
-                                                if sender.is_empty() { "server" } else { &sender },
-                                                &next_content,
-                                            );
+                                            // Re-anchor room CRDT to the genesis sequence matching clients'
+                                            // `fromInitialText(msg.content)` and checkpoint without per-char ops bloat.
+                                            room.crdt = CrdtDoc::from_initial_text(&next_content);
                                             room.revision += 1;
                                             room.content = next_content.clone();
                                             room.history.push((room.revision, next_content.clone()));
@@ -2455,20 +2461,16 @@ async fn handle_ws_client(
                                                 "content": next_content,
                                             })
                                             .to_string();
-                                            (msg, Some((room.revision, delta_ops, room.crdt.clone())))
+                                            (msg, Some((room.revision, room.crdt.clone())))
                                         } else {
                                             (raw_str, None)
                                         }
                                     };
-                                    if let Some((rev, delta_ops, crdt_snap)) = journal_batch
-                                        && !delta_ops.is_empty()
-                                    {
-                                        let _ = append_crdt_journal_ops(
+                                    if let Some((rev, crdt_snap)) = journal_batch {
+                                        let _ = checkpoint_unflushed_crdt(
                                             &state.scripts_dir,
                                             &room_id,
                                             rev,
-                                            &sender,
-                                            delta_ops,
                                             crdt_snap,
                                         )
                                         .await;
