@@ -14,7 +14,7 @@ make dev
 
 ## Additional Targets & Prerequisites
 
-- **Rust** (`1.85+`, Edition 2024) with `rustfmt`, `clippy`, and `wasm32-unknown-unknown` (`make setup`).
+- **Rust** (`1.88+` stable, Edition 2024) with `rustfmt`, `clippy`, and `wasm32-unknown-unknown` (`make setup`).
 - **Node.js** (`18+`, optional — used by `make lint` to syntax-check `src/web/*.js`).
 - **Python 3** + `pip install -r docs/requirements.txt` (optional — `make docs-serve`).
 

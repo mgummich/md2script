@@ -34,7 +34,7 @@ wasm:
 	cp target/wasm32-unknown-unknown/release/md2script.wasm $(WEB_DIR)/engine.wasm
 
 build:
-	$(CARGO) build $(CARGO_FLAGS) --release --locked
+	$(CARGO) build $(CARGO_FLAGS) --release --locked --bin md2script
 
 docs-serve:
 	@if [ -x .venv/bin/mkdocs ]; then .venv/bin/mkdocs serve; \

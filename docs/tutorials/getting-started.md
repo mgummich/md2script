@@ -18,7 +18,7 @@ You can run **md2script** either as a self-hosted web studio (`md2script serve`)
 
 === "Build from Source (Rust)"
 
-    Requires **Rust 1.85+** (Edition 2024). Bundled SQLite compiles automatically via `cc` with zero external database installation.
+    Requires **Rust 1.88+** (stable, Edition 2024). Bundled SQLite compiles automatically via `cc` with zero external database installation.
 
     ```bash
     git clone https://github.com/mgummich/md2script.git

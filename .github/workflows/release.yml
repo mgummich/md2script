@@ -54,7 +54,7 @@ jobs:
           cp target/wasm32-unknown-unknown/release/md2script.wasm src/web/engine.wasm
 
       - name: Build native release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin md2script --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
