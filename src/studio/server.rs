@@ -17,7 +17,7 @@ use crate::layout::{
 use crate::lookup::{GrammarReport, LookupResponse, analyze_grammar, lookup_word};
 use crate::names::{NameSearchResponse, search_character_names};
 use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
-use crate::store::ScriptCacheUpdate;
+use crate::store::{FtsScriptSyncEntry, ScriptCacheUpdate, WorkspaceSearchHit};
 use crate::templates::{FEATURE_FILM_TEMPLATE, ScriptTemplate, builtin_templates};
 use crate::workspace::{
     PluginDescriptor, ScriptWorkspaceMeta, ShareAccessResult, ShareLink, SnapshotRecord,
@@ -27,14 +27,14 @@ use crate::workspace::{
     delete_share_link, delete_user, get_snapshot, has_any_users, hydrate_crdt_room, list_plugins,
     list_share_links_for_script, list_snapshots, list_users, load_script_meta, load_sprints,
     load_workspace_script_index, record_sprint_session, recover_unflushed_manuscript,
-    resolve_persisted_session, revoke_persisted_session, save_script_meta, spawn_file_watcher,
-    three_way_merge_lines, upsert_script_cache_entries, verify_share_link_access,
-    verify_user_credentials,
+    resolve_persisted_session, revoke_persisted_session, save_script_meta, search_workspace,
+    spawn_file_watcher, sync_fts_scripts, three_way_merge_lines, upsert_script_cache_entries,
+    verify_share_link_access, verify_user_credentials,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -42,14 +42,17 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use chrono::Utc;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 use uuid::Uuid;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
@@ -62,6 +65,7 @@ const EMBEDDED_OVERVIEW_JS: &str = include_str!("../web/overview.js");
 const EMBEDDED_MODALS_JS: &str = include_str!("../web/modals.js");
 const EMBEDDED_CRDT_CLIENT_JS: &str = include_str!("../web/crdt_client.js");
 const EMBEDDED_WASM_CLIENT_JS: &str = include_str!("../web/wasm_client.js");
+const EMBEDDED_WASM_WORKER_JS: &str = include_str!("../web/wasm_worker.js");
 const EMBEDDED_ENGINE_WASM: &[u8] = include_bytes!("../web/engine.wasm");
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../web/manifest.json");
 const EMBEDDED_SW_JS: &str = include_str!("../web/sw.js");
@@ -93,6 +97,15 @@ pub struct AuthSession {
     pub expires_unix: u64,
 }
 
+#[derive(Debug, Clone)]
+struct AuthAttemptWindow {
+    failures: u32,
+    window_start_unix: u64,
+}
+
+const AUTH_RATE_WINDOW_SECS: u64 = 60;
+const AUTH_MAX_FAILURES_PER_WINDOW: u32 = 8;
+
 #[derive(Clone)]
 pub struct AppState {
     pub scripts_dir: PathBuf,
@@ -103,11 +116,17 @@ pub struct AppState {
     pub rooms: Arc<RwLock<HashMap<String, RoomState>>>,
     pub sessions: Arc<RwLock<HashMap<String, AuthSession>>>,
     pub has_users_cache: Arc<RwLock<Option<bool>>>,
+    auth_failures: Arc<Mutex<HashMap<String, AuthAttemptWindow>>>,
+    argon2_semaphore: Arc<Semaphore>,
+    heavy_job_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(scripts_dir: PathBuf, web_dir: PathBuf) -> Self {
         let (fs_events_tx, _) = broadcast::channel(64);
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         Self {
             scripts_dir,
             web_dir,
@@ -119,6 +138,9 @@ impl AppState {
             rooms: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             has_users_cache: Arc::new(RwLock::new(None)),
+            auth_failures: Arc::new(Mutex::new(HashMap::new())),
+            argon2_semaphore: Arc::new(Semaphore::new(cores.clamp(2, 8))),
+            heavy_job_semaphore: Arc::new(Semaphore::new((cores * 2).clamp(4, 16))),
         }
     }
 
@@ -143,6 +165,86 @@ impl AppState {
             (s.expires_unix == 0 || s.expires_unix > now_unix)
                 && !s.username.eq_ignore_ascii_case(target)
         });
+    }
+
+    async fn check_auth_rate_limit(&self, key: &str) -> Result<(), (StatusCode, String)> {
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        let mut guard = self.auth_failures.lock().await;
+        if let Some(win) = guard.get_mut(key) {
+            if now_unix.saturating_sub(win.window_start_unix) >= AUTH_RATE_WINDOW_SECS {
+                guard.remove(key);
+            } else if win.failures >= AUTH_MAX_FAILURES_PER_WINDOW {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many failed authentication attempts; retry in 60 seconds".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_auth_failure(&self, key: String) {
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        let mut guard = self.auth_failures.lock().await;
+        if guard.len() >= 512 {
+            guard.retain(|_, w| {
+                now_unix.saturating_sub(w.window_start_unix) < AUTH_RATE_WINDOW_SECS
+            });
+        }
+        let entry = guard.entry(key).or_insert(AuthAttemptWindow {
+            failures: 0,
+            window_start_unix: now_unix,
+        });
+        if now_unix.saturating_sub(entry.window_start_unix) >= AUTH_RATE_WINDOW_SECS {
+            entry.failures = 1;
+            entry.window_start_unix = now_unix;
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+    }
+
+    async fn clear_auth_failures(&self, key: &str) {
+        self.auth_failures.lock().await.remove(key);
+    }
+
+    async fn acquire_argon2_permit(&self) -> Result<OwnedSemaphorePermit, (StatusCode, String)> {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            self.argon2_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Authentication service busy; retry shortly".into(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Authentication limiter closed".into(),
+            )
+        })
+    }
+
+    async fn acquire_heavy_job_permit(&self) -> Result<OwnedSemaphorePermit, (StatusCode, String)> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.heavy_job_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Export/import queue busy; retry shortly".into(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Export/import limiter closed".into(),
+            )
+        })
     }
 }
 
@@ -251,6 +353,19 @@ pub struct LookupQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+pub struct WorkspaceSearchQuery {
+    pub q: Option<String>,
+    pub project: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceSearchResponse {
+    pub query: String,
+    pub results: Vec<WorkspaceSearchHit>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 pub struct NameQuery {
     pub q: Option<String>,
     pub origin: Option<String>,
@@ -350,6 +465,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/modals.js", get(serve_modals_js))
         .route("/crdt_client.js", get(serve_crdt_client_js))
         .route("/wasm_client.js", get(serve_wasm_client_js))
+        .route("/wasm_worker.js", get(serve_wasm_worker_js))
         .route("/engine.wasm", get(serve_engine_wasm))
         .route("/manifest.json", get(serve_manifest))
         .route("/sw.js", get(serve_sw))
@@ -366,6 +482,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/templates", get(api_templates))
         .route("/api/names", get(api_search_names))
         .route("/api/lookup", get(api_lookup))
+        .route("/api/search", get(api_search_workspace))
         .route("/api/parse", post(api_parse))
         .route("/api/import", post(api_import))
         .route("/api/refactor/rename-character", post(api_rename_character))
@@ -560,138 +677,315 @@ pub async fn ensure_scripts_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn serve_static_asset(
-    web_dir: &Path,
-    filename: &str,
-    fallback: &'static str,
-    mime: &'static str,
-) -> Response {
-    let bytes = match tokio::fs::read(web_dir.join(filename)).await {
-        Ok(raw) => Bytes::from(raw),
-        Err(_) => match tokio::fs::read(Path::new("src/web").join(filename)).await {
-            Ok(raw) => Bytes::from(raw),
-            Err(_) => Bytes::from_static(fallback.as_bytes()),
-        },
-    };
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+struct PrecompressedAsset {
+    raw: Bytes,
+    gzip: Bytes,
+    etag: String,
 }
 
-async fn serve_index(State(s): State<Arc<AppState>>) -> Response {
+fn gzip_bytes(raw: &[u8]) -> Bytes {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::default());
+    let _ = enc.write_all(raw);
+    Bytes::from(enc.finish().unwrap_or_else(|_| raw.to_vec()))
+}
+
+fn compute_etag_for_bytes(raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw);
+    let mut hex = String::with_capacity(18);
+    hex.push('"');
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{:02x}", b);
+    }
+    hex.push('"');
+    hex
+}
+
+fn embedded_asset_cache() -> &'static HashMap<&'static str, PrecompressedAsset> {
+    static CACHE: OnceLock<HashMap<&'static str, PrecompressedAsset>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let entries: &[(&'static str, &'static [u8])] = &[
+            ("index.html", EMBEDDED_INDEX_HTML.as_bytes()),
+            ("styles.css", EMBEDDED_STYLES_CSS.as_bytes()),
+            ("app.js", EMBEDDED_APP_JS.as_bytes()),
+            ("corkboard.js", EMBEDDED_CORKBOARD_JS.as_bytes()),
+            ("timeline.js", EMBEDDED_TIMELINE_JS.as_bytes()),
+            ("analytics.js", EMBEDDED_ANALYTICS_JS.as_bytes()),
+            ("overview.js", EMBEDDED_OVERVIEW_JS.as_bytes()),
+            ("modals.js", EMBEDDED_MODALS_JS.as_bytes()),
+            ("crdt_client.js", EMBEDDED_CRDT_CLIENT_JS.as_bytes()),
+            ("wasm_client.js", EMBEDDED_WASM_CLIENT_JS.as_bytes()),
+            ("wasm_worker.js", EMBEDDED_WASM_WORKER_JS.as_bytes()),
+            ("engine.wasm", EMBEDDED_ENGINE_WASM),
+            ("manifest.json", EMBEDDED_MANIFEST_JSON.as_bytes()),
+            ("sw.js", EMBEDDED_SW_JS.as_bytes()),
+        ];
+        let mut map = HashMap::with_capacity(entries.len());
+        for &(name, bytes) in entries {
+            map.insert(
+                name,
+                PrecompressedAsset {
+                    raw: Bytes::from_static(bytes),
+                    gzip: gzip_bytes(bytes),
+                    etag: compute_etag_for_bytes(bytes),
+                },
+            );
+        }
+        map
+    })
+}
+
+fn client_accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.split(',').any(|part| {
+                let mut pieces = part.trim().split(';');
+                let enc = pieces.next().unwrap_or("").trim();
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                !pieces.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+            })
+        })
+}
+
+fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|cand| {
+                let trimmed = cand.trim();
+                trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag)
+            })
+        })
+}
+
+async fn serve_asset_bytes(
+    web_dir: &Path,
+    filename: &'static str,
+    fallback: &'static [u8],
+    mime: &'static str,
+    req_headers: &HeaderMap,
+) -> Response {
+    let disk_override = match tokio::fs::read(web_dir.join(filename)).await {
+        Ok(raw) => Some(raw),
+        Err(_) => tokio::fs::read(Path::new("src/web").join(filename))
+            .await
+            .ok(),
+    };
+
+    let wants_gzip = client_accepts_gzip(req_headers);
+
+    let (etag, body_bytes, is_gzipped) = match disk_override {
+        Some(disk_raw) if disk_raw.as_slice() != fallback => {
+            let etag = compute_etag_for_bytes(&disk_raw);
+            if if_none_match_hits(req_headers, &etag) {
+                return build_not_modified_response(&etag);
+            }
+            if wants_gzip && disk_raw.len() >= 256 {
+                (etag, gzip_bytes(&disk_raw), true)
+            } else {
+                (etag, Bytes::from(disk_raw), false)
+            }
+        }
+        _ => {
+            if let Some(pre) = embedded_asset_cache().get(filename) {
+                if if_none_match_hits(req_headers, &pre.etag) {
+                    return build_not_modified_response(&pre.etag);
+                }
+                if wants_gzip && pre.gzip.len() < pre.raw.len() {
+                    (pre.etag.clone(), pre.gzip.clone(), true)
+                } else {
+                    (pre.etag.clone(), pre.raw.clone(), false)
+                }
+            } else {
+                let etag = compute_etag_for_bytes(fallback);
+                (etag, Bytes::from_static(fallback), false)
+            }
+        }
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=0, must-revalidate"),
+    );
+    resp_headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+        resp_headers.insert(header::ETAG, etag_val);
+    }
+    if is_gzipped {
+        resp_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    (StatusCode::OK, resp_headers, body_bytes).into_response()
+}
+
+fn build_not_modified_response(etag: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=0, must-revalidate"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(etag_val) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, etag_val);
+    }
+    (StatusCode::NOT_MODIFIED, headers, Bytes::new()).into_response()
+}
+
+async fn serve_static_asset(
+    web_dir: &Path,
+    filename: &'static str,
+    fallback: &'static str,
+    mime: &'static str,
+    headers: &HeaderMap,
+) -> Response {
+    serve_asset_bytes(web_dir, filename, fallback.as_bytes(), mime, headers).await
+}
+
+async fn serve_index(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "index.html",
         EMBEDDED_INDEX_HTML,
         "text/html; charset=utf-8",
+        &headers,
     )
     .await
 }
 
-async fn serve_styles(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_styles(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "styles.css",
         EMBEDDED_STYLES_CSS,
         "text/css; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_app_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_app_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "app.js",
         EMBEDDED_APP_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_corkboard_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_corkboard_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "corkboard.js",
         EMBEDDED_CORKBOARD_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_timeline_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_timeline_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "timeline.js",
         EMBEDDED_TIMELINE_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_analytics_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_analytics_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "analytics.js",
         EMBEDDED_ANALYTICS_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_overview_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_overview_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "overview.js",
         EMBEDDED_OVERVIEW_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_modals_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_modals_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "modals.js",
         EMBEDDED_MODALS_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_crdt_client_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_crdt_client_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "crdt_client.js",
         EMBEDDED_CRDT_CLIENT_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_wasm_client_js(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_wasm_client_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "wasm_client.js",
         EMBEDDED_WASM_CLIENT_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
-async fn serve_engine_wasm(State(s): State<Arc<AppState>>) -> Response {
-    let bytes = match tokio::fs::read(s.web_dir.join("engine.wasm")).await {
-        Ok(b) => Bytes::from(b),
-        Err(_) => match tokio::fs::read(Path::new("src/web/engine.wasm")).await {
-            Ok(b) => Bytes::from(b),
-            Err(_) => Bytes::from_static(EMBEDDED_ENGINE_WASM),
-        },
-    };
-    ([(header::CONTENT_TYPE, "application/wasm")], bytes).into_response()
+async fn serve_wasm_worker_js(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_static_asset(
+        &s.web_dir,
+        "wasm_worker.js",
+        EMBEDDED_WASM_WORKER_JS,
+        "application/javascript; charset=utf-8",
+        &headers,
+    )
+    .await
 }
-async fn serve_manifest(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_engine_wasm(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_asset_bytes(
+        &s.web_dir,
+        "engine.wasm",
+        EMBEDDED_ENGINE_WASM,
+        "application/wasm",
+        &headers,
+    )
+    .await
+}
+async fn serve_manifest(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "manifest.json",
         EMBEDDED_MANIFEST_JSON,
         "application/manifest+json",
+        &headers,
     )
     .await
 }
-async fn serve_sw(State(s): State<Arc<AppState>>) -> Response {
+async fn serve_sw(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     serve_static_asset(
         &s.web_dir,
         "sw.js",
         EMBEDDED_SW_JS,
         "application/javascript; charset=utf-8",
+        &headers,
     )
     .await
 }
@@ -757,8 +1051,27 @@ async fn api_auth_status(
 
 async fn api_auth_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let client_tag = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let rate_key = format!(
+        "login:{}:{}",
+        client_tag,
+        req.username
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    );
+    state.check_auth_rate_limit(&rate_key).await?;
+
     // 1. Direct shared studio token login
     if let Some(provided_tok) = req
         .token
@@ -768,6 +1081,7 @@ async fn api_auth_login(
         && let Some(ref expected) = state.auth_token
         && token_matches_constant_time(provided_tok, expected)
     {
+        state.clear_auth_failures(&rate_key).await;
         return Ok(Json(serde_json::json!({
             "token": expected,
             "username": "studio-admin",
@@ -777,7 +1091,12 @@ async fn api_auth_login(
 
     // 2. Multi-user account login (username + Argon2id password, persisted with TTL)
     if let (Some(u), Some(p)) = (req.username.as_deref(), req.password.as_deref()) {
-        if let Some(user) = verify_user_credentials(&state.scripts_dir, u, p).await {
+        let verified_user = {
+            let _permit = state.acquire_argon2_permit().await?;
+            verify_user_credentials(&state.scripts_dir, u, p).await
+        };
+        if let Some(user) = verified_user {
+            state.clear_auth_failures(&rate_key).await;
             let ttl_secs = req.ttl_hours.unwrap_or(24 * 30).max(1).saturating_mul(3600);
             let persisted =
                 create_persisted_session(&state.scripts_dir, &user.username, user.role, ttl_secs)
@@ -805,6 +1124,7 @@ async fn api_auth_login(
         if let Some(ref expected) = state.auth_token
             && token_matches_constant_time(p.trim(), expected)
         {
+            state.clear_auth_failures(&rate_key).await;
             return Ok(Json(serde_json::json!({
                 "token": expected,
                 "username": "studio-admin",
@@ -813,6 +1133,7 @@ async fn api_auth_login(
         }
     }
 
+    state.record_auth_failure(rate_key).await;
     Err((
         StatusCode::UNAUTHORIZED,
         "Invalid username, password, or access token".into(),
@@ -854,9 +1175,12 @@ async fn api_upsert_user(
     } else {
         req.role
     };
-    let created = create_or_update_user(&state.scripts_dir, &req.username, &req.password, role)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let created = {
+        let _permit = state.acquire_argon2_permit().await?;
+        create_or_update_user(&state.scripts_dir, &req.username, &req.password, role)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
     state.evict_user_sessions(&created.username).await;
     *state.has_users_cache.write().await = Some(true);
     Ok(Json(created))
@@ -937,14 +1261,28 @@ async fn resolve_verified_share(
     token: &str,
     passcode: Option<&str>,
 ) -> Result<ShareLink, (StatusCode, String)> {
-    match verify_share_link_access(&state.scripts_dir, token, passcode).await {
+    let rate_key = format!("share:{}", token.trim());
+    state.check_auth_rate_limit(&rate_key).await?;
+    let outcome = {
+        let _permit = state.acquire_argon2_permit().await?;
+        verify_share_link_access(&state.scripts_dir, token, passcode).await
+    };
+    match outcome {
         ShareAccessResult::NotFound => Err((StatusCode::NOT_FOUND, "Share link not found".into())),
         ShareAccessResult::Expired => Err((StatusCode::GONE, "Share link has expired".into())),
-        ShareAccessResult::PasscodeRequired => Err((
-            StatusCode::UNAUTHORIZED,
-            "Passcode required for this share link".into(),
-        )),
-        ShareAccessResult::Granted(link) => Ok(link),
+        ShareAccessResult::PasscodeRequired => {
+            if passcode.is_some() {
+                state.record_auth_failure(rate_key).await;
+            }
+            Err((
+                StatusCode::UNAUTHORIZED,
+                "Passcode required for this share link".into(),
+            ))
+        }
+        ShareAccessResult::Granted(link) => {
+            state.clear_auth_failures(&rate_key).await;
+            Ok(link)
+        }
     }
 }
 
@@ -1084,6 +1422,88 @@ async fn api_lookup(Query(q): Query<LookupQuery>) -> Json<LookupResponse> {
     Json(lookup_word(q.q.as_deref().unwrap_or("")))
 }
 
+async fn api_search_workspace(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WorkspaceSearchQuery>,
+) -> Result<Json<WorkspaceSearchResponse>, (StatusCode, String)> {
+    let raw_query = q.q.unwrap_or_default();
+    if raw_query.trim().is_empty() {
+        return Ok(Json(WorkspaceSearchResponse {
+            query: String::new(),
+            results: Vec::new(),
+        }));
+    }
+
+    // Lazily synchronize any unindexed or externally modified manuscripts on disk into FTS5.
+    if let Ok(mut rd) = tokio::fs::read_dir(&state.scripts_dir).await {
+        let index = load_workspace_script_index(&state.scripts_dir).await;
+        let default_project = ScriptWorkspaceMeta::default().project;
+        let mut sync_batch = Vec::new();
+
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if !is_script_file(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let disk_size = meta.len();
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script")
+                .to_string();
+
+            let row = index.rows.get(&id);
+            let fts_fresh = index.indexed_fts_scripts.contains(&id)
+                && !index.dirty_crdt_slugs.contains(&id)
+                && row.is_some_and(|r| {
+                    r.cached_mtime_ns == Some(mtime_ns) && r.cached_size_bytes == Some(disk_size)
+                });
+            if fts_fresh {
+                continue;
+            }
+
+            if let Ok(content) = read_script_with_journal_recovery(&state, &id, &path).await {
+                let title = infer_script_title(&content, &id);
+                let project = row
+                    .map(|r| r.project.clone())
+                    .unwrap_or_else(|| default_project.clone());
+                let refreshed_mtime_ns = tokio::fs::metadata(&path)
+                    .await
+                    .map(|m| metadata_mtime_ns(&m))
+                    .unwrap_or(mtime_ns);
+                sync_batch.push(FtsScriptSyncEntry {
+                    slug: id,
+                    project,
+                    title,
+                    size_bytes: content.len() as u64,
+                    content,
+                    mtime_ns: refreshed_mtime_ns,
+                });
+            }
+        }
+
+        if !sync_batch.is_empty() {
+            let _ = sync_fts_scripts(&state.scripts_dir, sync_batch).await;
+        }
+    }
+
+    let results = search_workspace(
+        &state.scripts_dir,
+        &raw_query,
+        q.project.as_deref(),
+        q.limit.unwrap_or(40),
+    )
+    .await;
+    Ok(Json(WorkspaceSearchResponse {
+        query: raw_query,
+        results,
+    }))
+}
+
 async fn resolve_baseline_and_changed(
     state: &AppState,
     script_id: Option<&str>,
@@ -1170,8 +1590,10 @@ async fn api_parse(
 }
 
 async fn api_import(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<ImportResponse>, (StatusCode, String)> {
+    let _permit = state.acquire_heavy_job_permit().await?;
     let raw = base64::engine::general_purpose::STANDARD
         .decode(req.data_base64.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {}", e)))?;
@@ -1253,6 +1675,10 @@ async fn api_export_pdf(
     Query(query): Query<ExportQuery>,
     Json(req): Json<ExportRequest>,
 ) -> Response {
+    let _permit = match state.acquire_heavy_job_permit().await {
+        Ok(p) => p,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
     let (doc, laid, _) = prepare_laid_out_script(
         &state,
         &req.content,
@@ -1365,6 +1791,7 @@ async fn api_export_any(
                     "Provide at least one recipient name for batch watermarking".into(),
                 ));
             }
+            let _permit = state.acquire_heavy_job_permit().await?;
             let (_base, changed_set) = resolve_baseline_and_changed(
                 &state,
                 req.script_id.as_deref(),
@@ -2249,19 +2676,21 @@ async fn write_script_to_disk(
         .unwrap_or("script.fountain")
         .to_string();
     let title = infer_script_title(content, slug);
+    let meta = load_script_meta(dir, slug).await;
     if let Ok(fmeta) = tokio::fs::metadata(&path).await {
-        let _ = upsert_script_cache_entries(
+        let _ = sync_fts_scripts(
             dir,
-            vec![ScriptCacheUpdate {
+            vec![FtsScriptSyncEntry {
                 slug: slug.to_string(),
+                project: meta.project.clone(),
                 title: title.clone(),
+                content: content.to_string(),
                 size_bytes: content.len() as u64,
                 mtime_ns: metadata_mtime_ns(&fmeta),
             }],
         )
         .await;
     }
-    let meta = load_script_meta(dir, slug).await;
 
     Ok(Json(SavedScriptDetail {
         id: slug.to_string(),

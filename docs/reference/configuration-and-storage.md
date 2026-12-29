@@ -14,6 +14,7 @@ Complete reference for server flags, environment variables, `LayoutOptions` JSON
 | `--plugins-dir <DIR>` | — | `plugins` | Directory scanned for browser `.js` plugins (auto-seeded on startup). |
 | `--auth-token <TOKEN>` | `MD2SCRIPT_AUTH_TOKEN` | *unset* | Static bearer/query service token verified in constant time (`subtle::ConstantTimeEq`). |
 | — | `RUST_LOG` | `info` | Standard log verbosity filter. |
+| — | `MD2SCRIPT_TTF_PATH` | *unset* | Optional path to a custom `.ttf` typeface (or drop `.ttf` files into `<scripts-dir>/.workspace/fonts/`). |
 
 ---
 
@@ -48,7 +49,7 @@ Complete reference for server flags, environment variables, `LayoutOptions` JSON
 
 ## WAL-Mode SQLite Schema (`.workspace/studio.db`)
 
-`src/studio/store.rs` initializes `.workspace/studio.db` with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA user_version = 2` (automatically migrating `v1` databases in place).
+`src/studio/store.rs` initializes `.workspace/studio.db` with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA user_version = 3` (automatically migrating `v1` and `v2` databases in place, including the `workspace_fts` SQLite FTS5 full-text search index and `fts_doc_map` rowid directory).
 
 ```mermaid
 erDiagram

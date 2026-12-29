@@ -59,7 +59,8 @@ Public endpoints that do **not** require a studio login:
 | `POST /api/export/pdf` | Accepts `ExportRequest` (`?disposition=inline\|attachment`) and returns `%PDF-1.4` bytes. |
 | `POST /api/export/{format}` | `{format}` in `pdf`, `epub`, `docx`, `fdx`, `html`, `rtf`, `txt`, `textbundle`, `highland`, `watermark-batch`. |
 | `POST /api/import` | Body `{ "filename", "data_base64" }`. Melts `.pdf`, `.docx`, `.fdx`, `.fadein`, `.celtx`, `.astx`, `.textbundle`, `.highland`, or `.txt` into `{ "fountain", "shelf_json"?, "detected_format" }`. |
-| `POST /api/reports/{kind}` | `{kind}` in `scene`, `location`, `character`, `dialogue` (`?format=pdf\|csv\|json&character=NAME`). |
+| `POST /api/reports/{kind}` | `{kind}` in `scene`, `location`, `character`, `dialogue`, `breakdown` (`?format=pdf\|csv\|json&character=NAME`; extracts `[[prop:...]]`, `[[vfx:...]]`, `[[wardrobe:...]]`, `[[sfx:...]]`, `[[stunt:...]]`, `[[extras:...]]`). |
+| `GET /api/search?q=<query>&project=&limit=40` | Workspace-wide BM25 full-text search (SQLite FTS5) across all saved manuscripts, lookbooks, and shelf notes. |
 | `POST /api/refactor/rename-character` | Body `{ "content", "old_name", "new_name" }` -> `{ "content", "replacements" }`. |
 | `GET /api/lookup?q=<word>` | Offline dictionary definition, action synonyms, and phonetic rhymes. |
 | `GET /api/names?q=&origin=&gender=&limit=60&seed=0` | Queries the 250,000+ multicultural character name engine. |
@@ -82,7 +83,7 @@ Connect to `ws://host/api/ws/<script-slug>?token=<sess_token>`:
      "peers": 2,
      "revision": 14,
      "cursors": [],
-     "crdt_state": { "nodes": [...], "clock": 1842 }
+     "crdt_state": { "clock": 1842, "sites": ["0", "client-7f2a"], "compact_nodes": [[1, 0, "I", 0, 1]] }
    }
    ```
 2. **Character-Level CRDT Delta (`crdt_ops`)** *(bidirectional)*:

@@ -150,12 +150,13 @@ export function openLookupModal(initialWord, onInsertWord) {
           out.innerHTML = `<div class="outline-empty">Enter any English word to inspect definitions, stronger action verbs, synonyms, antonyms, and rhymes offline.</div>`;
           return;
         }
-        let d = null;
-        try {
-          const res = await _fetch(`/api/lookup?q=${encodeURIComponent(q)}`);
-          if (res.ok) d = await res.json();
-        } catch (_) {}
-        if (!d) d = await wasmLookupOffline(q);
+        let d = await wasmLookupOffline(q);
+        if (!d) {
+          try {
+            const res = await _fetch(`/api/lookup?q=${encodeURIComponent(q)}`);
+            if (res.ok) d = await res.json();
+          } catch (_) {}
+        }
         if (!d) return;
         out.innerHTML = renderLookupResultHtml(d);
         out.querySelectorAll("[data-ins-word]").forEach((btn) => {
@@ -878,6 +879,7 @@ export async function openSprintsModal(ctx) {
 /* 9. INLINE /LOOKUP + COMMAND PALETTE (type any word to trigger live offline dictionary/synonyms/rhymes!) */
 export function openCommandPalette(actions) {
   const cmds = [
+    { id: "search", label: "/search — Workspace-Wide Full-Text Search Across Scripts & Bibles (Cmd/Ctrl+Shift+F)", run: actions.openWorkspaceSearch },
     { id: "lookup", label: "/lookup — Offline Dictionary, Action Synonyms & Rhyme Finder", run: () => actions.openLookup("") },
     { id: "find", label: "/find — Screenplay-Scoped Find & Replace (Dialogue, Action, Slugs)", run: actions.openFindBar },
     { id: "share", label: "/share — Read-Only Table Read Share Links & Multi-User Accounts", run: actions.openUsersAndShares },
@@ -930,12 +932,13 @@ export function openCommandPalette(actions) {
         // Live inline word lookup whenever user types a word
         const cleanWord = rawQ.replace(/^\//, "").trim();
         if (cleanWord.length >= 2 && /^[a-zA-Z]+$/.test(cleanWord)) {
-          let d = null;
-          try {
-            const r = await _fetch(`/api/lookup?q=${encodeURIComponent(cleanWord)}`);
-            if (r.ok) d = await r.json();
-          } catch (_) {}
-          if (!d) d = await wasmLookupOffline(cleanWord);
+          let d = await wasmLookupOffline(cleanWord);
+          if (!d) {
+            try {
+              const r = await _fetch(`/api/lookup?q=${encodeURIComponent(cleanWord)}`);
+              if (r.ok) d = await r.json();
+            } catch (_) {}
+          }
           if (d && (d.definition || d.synonyms?.length || d.rhymes?.length)) {
             inlineBox.innerHTML = renderLookupResultHtml(d);
             inlineBox.querySelectorAll("[data-ins-word]").forEach((btn) =>
@@ -958,6 +961,68 @@ export function openCommandPalette(actions) {
         }
       });
       draw();
+      inp.focus();
+    }
+  );
+}
+
+export function openWorkspaceSearchModal(onNavigateHit) {
+  showModal(
+    "Workspace-Wide Full-Text Search (SQLite FTS5)",
+    `
+    <div class="modal-stack">
+      <input id="ws-fts-input" class="input-compact" placeholder="Search dialogue, characters, props, lookbooks, or shelf notes across all scripts..." />
+      <div id="ws-fts-results" class="card-list" style="max-height:50vh;overflow:auto">
+        <div class="outline-empty">Type to search every manuscript, series bible, and shelf snippet in your workspace.</div>
+      </div>
+    </div>
+    `,
+    (body) => {
+      const inp = body.querySelector("#ws-fts-input");
+      const box = body.querySelector("#ws-fts-results");
+      let timer = null;
+
+      const runQuery = async () => {
+        const q = inp.value.trim();
+        if (!q) {
+          box.innerHTML = `<div class="outline-empty">Type to search every manuscript, series bible, and shelf snippet in your workspace.</div>`;
+          return;
+        }
+        try {
+          const r = await _fetch(`/api/search?q=${encodeURIComponent(q)}&limit=40`);
+          if (!r.ok) return;
+          const data = await r.json();
+          const hits = data.results || [];
+          if (!hits.length) {
+            box.innerHTML = `<div class="outline-empty">No matches for "${esc(q)}".</div>`;
+            return;
+          }
+          box.innerHTML = hits
+            .map(
+              (h, idx) => `
+              <div class="item-card" data-hit-idx="${idx}" style="cursor:pointer">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span class="item-card-title">${esc(h.title)} <span style="opacity:0.65;font-weight:400">(${esc(h.project)})</span></span>
+                  <span class="page-pill">${esc(h.kind)}${h.kind === "script" ? ` · Ln ${h.line}` : ""}</span>
+                </div>
+                <div class="item-card-desc" style="margin-top:4px;font-family:var(--font-editor)">${esc(h.snippet)}</div>
+              </div>`
+            )
+            .join("");
+          box.querySelectorAll("[data-hit-idx]").forEach((el) =>
+            el.addEventListener("click", () => {
+              const chosen = hits[Number(el.dataset.hitIdx)];
+              closeModal();
+              if (chosen && onNavigateHit) onNavigateHit(chosen);
+            })
+          );
+        } catch (_) {}
+      };
+
+      inp.addEventListener("input", () => {
+        clearTimeout(timer);
+        timer = setTimeout(runQuery, 90);
+      });
       inp.focus();
     }
   );

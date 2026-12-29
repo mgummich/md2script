@@ -83,6 +83,16 @@ pub struct WriterLint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BreakdownItem {
+    pub category: String,
+    pub item: String,
+    pub scene_number: String,
+    pub scene_heading: String,
+    pub page: usize,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenplayAnalytics {
     pub network_nodes: Vec<NetworkNode>,
     pub network_edges: Vec<NetworkEdge>,
@@ -93,6 +103,8 @@ pub struct ScreenplayAnalytics {
     pub character_matrix: Vec<CharacterMatrixRow>,
     pub representation: Vec<GroupShare>,
     pub writer_lints: Vec<WriterLint>,
+    #[serde(default)]
+    pub breakdown_items: Vec<BreakdownItem>,
 }
 
 pub fn format_eighths(e: usize) -> String {
@@ -353,8 +365,9 @@ pub fn analyze_script(
         }
     }
 
-    // 5. Writer Readability, Cliché & Pacing Lints
+    // 5. Writer Readability, Cliché & Pacing Lints + Department Breakdown Tags
     let writer_lints = collect_writer_lints(doc);
+    let breakdown_items = extract_breakdown_items(&flat_scenes);
 
     ScreenplayAnalytics {
         network_nodes,
@@ -366,7 +379,67 @@ pub fn analyze_script(
         character_matrix,
         representation,
         writer_lints,
+        breakdown_items,
     }
+}
+
+fn canonical_breakdown_category(prefix: &str) -> Option<&'static str> {
+    match prefix.trim().to_ascii_lowercase().as_str() {
+        "prop" | "props" => Some("Props"),
+        "vfx" | "visual fx" => Some("VFX"),
+        "sfx" | "sound" => Some("SFX"),
+        "wardrobe" | "costume" | "costumes" => Some("Wardrobe"),
+        "stunt" | "stunts" => Some("Stunts"),
+        "makeup" | "hair" => Some("Makeup/Hair"),
+        "vehicle" | "vehicles" => Some("Vehicles"),
+        "extras" | "bg" | "background" => Some("Extras"),
+        "animal" | "animals" => Some("Animals"),
+        "set" | "art" | "set dressing" => Some("Set Dressing"),
+        _ => None,
+    }
+}
+
+fn extract_breakdown_items(flat_scenes: &[&OutlineNode]) -> Vec<BreakdownItem> {
+    let mut items = Vec::new();
+    for (idx, scene) in flat_scenes.iter().enumerate() {
+        if scene.omitted {
+            continue;
+        }
+        let snum = scene
+            .scene_number
+            .clone()
+            .unwrap_or_else(|| (idx + 1).to_string());
+        for raw_note in &scene.notes {
+            let Some((raw_cat, raw_vals)) = raw_note.split_once(':') else {
+                continue;
+            };
+            let Some(category) = canonical_breakdown_category(raw_cat) else {
+                continue;
+            };
+            for piece in raw_vals.split(',') {
+                let clean = piece.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let already = items.iter().any(|b: &BreakdownItem| {
+                    b.scene_number == snum
+                        && b.category == category
+                        && b.item.eq_ignore_ascii_case(clean)
+                });
+                if !already {
+                    items.push(BreakdownItem {
+                        category: category.to_string(),
+                        item: clean.to_string(),
+                        scene_number: snum.clone(),
+                        scene_heading: scene.title.clone(),
+                        page: scene.page,
+                        line: scene.line,
+                    });
+                }
+            }
+        }
+    }
+    items
 }
 
 fn collect_scenes<'a>(nodes: &'a [OutlineNode], out: &mut Vec<&'a OutlineNode>) {
@@ -527,6 +600,7 @@ pub enum ReportKind {
     Location,
     Character,
     Dialogue,
+    Breakdown,
 }
 
 impl ReportKind {
@@ -536,6 +610,7 @@ impl ReportKind {
             "location" | "locations" => Some(Self::Location),
             "character" | "characters" | "cast" => Some(Self::Character),
             "dialogue" => Some(Self::Dialogue),
+            "breakdown" | "elements" | "props" | "tags" => Some(Self::Breakdown),
             _ => None,
         }
     }
@@ -679,6 +754,25 @@ pub fn generate_breakdown_report(
                 bytes: csv.into_bytes(),
             }
         }
+        (ReportKind::Breakdown, "csv") => {
+            let mut csv = String::from("Category,Element,Scene,Heading,Page,Line\n");
+            for item in &analytics.breakdown_items {
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{}\n",
+                    csv_cell(&item.category),
+                    csv_cell(&item.item),
+                    csv_cell(&item.scene_number),
+                    csv_cell(&item.scene_heading),
+                    item.page,
+                    item.line
+                ));
+            }
+            RenderedReport {
+                content_type: "text/csv; charset=utf-8",
+                filename: format!("{}-breakdown-report.csv", slug),
+                bytes: csv.into_bytes(),
+            }
+        }
         (_, "json") => {
             let json = serde_json::to_vec_pretty(analytics).unwrap_or_default();
             RenderedReport {
@@ -798,6 +892,32 @@ pub fn generate_breakdown_report(
                         }
                     }
                     (format!("DIALOGUE CONTINUITY REPORT — {}", title), rows)
+                }
+                ReportKind::Breakdown => {
+                    let mut rows = vec![
+                        format!(
+                            "{:<14} {:<24} {:<6} {:>4} {:<16}",
+                            "DEPARTMENT", "ELEMENT", "SCN#", "PAGE", "HEADING"
+                        ),
+                        "-".repeat(68),
+                    ];
+                    for b in &analytics.breakdown_items {
+                        rows.push(format!(
+                            "{:<14} {:<24} {:<6} {:>4} {:<16}",
+                            truncate_col(&b.category, 14),
+                            truncate_col(&b.item, 24),
+                            truncate_col(&b.scene_number, 6),
+                            b.page,
+                            truncate_col(&b.scene_heading, 16)
+                        ));
+                    }
+                    if analytics.breakdown_items.is_empty() {
+                        rows.push(
+                            "No inline breakdown tags found (use [[prop: ...]], [[vfx: ...]], [[wardrobe: ...]])."
+                                .to_string(),
+                        );
+                    }
+                    (format!("DEPARTMENT BREAKDOWN SCHEDULE — {}", title), rows)
                 }
             };
 

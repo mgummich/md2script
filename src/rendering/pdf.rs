@@ -11,6 +11,7 @@ use crate::ttf_img::{TrueTypeFont, load_workspace_image, style_slot_index};
 use anyhow::Result;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -65,23 +66,29 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         .collect();
 
     // Collect per-(FontFamily, bold, italic) TrueType `/Type0` Identity-H Unicode glyphs and embed subsetted SFNT streams!
-    let mut unicode_by_slot: BTreeMap<usize, (&'static TrueTypeFont, BTreeMap<u16, char>)> =
+    let mut unicode_by_slot: BTreeMap<usize, (Cow<'static, TrueTypeFont>, BTreeMap<u16, char>)> =
         BTreeMap::new();
     if script_has_non_winansi(script) {
         for pg in &script.pages {
             for r in &pg.runs {
                 for sp in &r.spans {
-                    if !is_all_winansi(&sp.text)
-                        && let Some(ttf) =
-                            TrueTypeFont::load_for_style(pg.font_family, sp.bold, sp.italic)
-                    {
+                    if !is_all_winansi(&sp.text) {
                         let slot = style_slot_index(pg.font_family, sp.bold, sp.italic);
-                        let entry = unicode_by_slot
-                            .entry(slot)
-                            .or_insert_with(|| (ttf, BTreeMap::new()));
-                        for ch in sp.text.chars() {
-                            if !is_winansi_char(ch) {
-                                entry.1.insert(ttf.glyph_id(ch), ch);
+                        if !unicode_by_slot.contains_key(&slot)
+                            && let Some(ttf) = TrueTypeFont::load_for_style_in_workspace(
+                                scripts_dir,
+                                pg.font_family,
+                                sp.bold,
+                                sp.italic,
+                            )
+                        {
+                            unicode_by_slot.insert(slot, (ttf, BTreeMap::new()));
+                        }
+                        if let Some((ttf, used_map)) = unicode_by_slot.get_mut(&slot) {
+                            for ch in sp.text.chars() {
+                                if !is_winansi_char(ch) {
+                                    used_map.insert(ttf.glyph_id(ch), ch);
+                                }
                             }
                         }
                     }
@@ -97,12 +104,12 @@ pub fn render_pdf_with_assets(script: &LaidOutScript, scripts_dir: Option<&Path>
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut embedded_unicode_slots: HashMap<usize, &'static TrueTypeFont> = HashMap::new();
+    let mut embedded_unicode_slots: HashMap<usize, &TrueTypeFont> = HashMap::new();
     for (slot, (ttf, used_map)) in &unicode_by_slot {
         if !used_map.is_empty() {
-            let uf_id = embed_truetype_type0_font(&mut builder, ttf, used_map);
+            let uf_id = embed_truetype_type0_font(&mut builder, ttf.as_ref(), used_map);
             font_res_map.push_str(&format!(" /FTU{} {} 0 R", slot, uf_id));
-            embedded_unicode_slots.insert(*slot, ttf);
+            embedded_unicode_slots.insert(*slot, ttf.as_ref());
         }
     }
 
@@ -478,7 +485,7 @@ fn extract_plain_meta(script: &LaidOutScript, keys: &[&str]) -> Option<String> {
 fn build_page_content_stream(
     page: &LaidOutPage,
     watermark: Option<&str>,
-    unicode_slots: &HashMap<usize, &'static TrueTypeFont>,
+    unicode_slots: &HashMap<usize, &TrueTypeFont>,
     page_xobjs: &[(String, usize, u32, u32, &crate::layout::PositionedImage)],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(4096);

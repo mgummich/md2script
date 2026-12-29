@@ -15,6 +15,8 @@ export class CrdtClientDoc {
     this.nodes = [];
     this.clock = 0;
     this.seen = new Set();
+    this.keyToIdx = new Map();
+    this.indexDirty = false;
     this.pending = [];
     this.offlineQueue = [];
     this.lastIdx = 0;
@@ -24,6 +26,8 @@ export class CrdtClientDoc {
     const chars = Array.from(text || "");
     this.nodes = new Array(chars.length);
     this.seen.clear();
+    this.keyToIdx.clear();
+    this.indexDirty = false;
     this.pending = [];
     this.clock = 0;
     this.lastIdx = 0;
@@ -32,6 +36,7 @@ export class CrdtClientDoc {
       const id = { clock: this.clock, site: "0" };
       const key = `${this.clock}:0`;
       this.seen.add(key);
+      this.keyToIdx.set(key, i);
       this.nodes[i] = {
         id,
         key,
@@ -42,15 +47,53 @@ export class CrdtClientDoc {
     }
   }
 
+  _rebuildIndex() {
+    this.keyToIdx.clear();
+    for (let i = 0; i < this.nodes.length; i++) {
+      this.keyToIdx.set(this.nodes[i].key, i);
+    }
+    this.indexDirty = false;
+  }
+
   loadSnapshot(snap) {
-    if (!snap || !Array.isArray(snap.nodes)) return;
+    if (!snap) return;
+    if (Array.isArray(snap.compact_nodes)) {
+      const sites = Array.isArray(snap.sites) && snap.sites.length ? snap.sites : ["0"];
+      this.seen.clear();
+      this.keyToIdx.clear();
+      this.indexDirty = false;
+      this.clock = Number(snap.clock || 0);
+      this.nodes = snap.compact_nodes.map((tuple, idx) => {
+        const clock = Number(tuple[0]);
+        const site = String(sites[Number(tuple[1])] ?? "0");
+        const id = { clock, site };
+        const key = opKey(id);
+        if (clock > this.clock) this.clock = clock;
+        this.seen.add(key);
+        this.keyToIdx.set(key, idx);
+        return {
+          id,
+          key,
+          ch: String(tuple[2] ?? ""),
+          deleted: Boolean(tuple[3]),
+          depth: Number(tuple[4] || 1),
+        };
+      });
+      this.pending = [];
+      this.lastIdx = 0;
+      return;
+    }
+    if (!Array.isArray(snap.nodes)) return;
     this.seen.clear();
+    this.keyToIdx.clear();
+    this.indexDirty = false;
     this.clock = Number(snap.clock || 0);
-    this.nodes = snap.nodes.map((n) => {
+    this.nodes = snap.nodes.map((n, idx) => {
       const id = { clock: Number(n.id.clock), site: String(n.id.site) };
       const key = opKey(id);
       if (id.clock > this.clock) this.clock = id.clock;
       this.seen.add(key);
+      this.keyToIdx.set(key, idx);
       return {
         id,
         key,
@@ -82,10 +125,17 @@ export class CrdtClientDoc {
         return guess;
       }
     }
-    for (let i = 0; i < len; i++) {
-      if (this.nodes[i].key === targetKey) {
-        this.lastIdx = i;
-        return i;
+    const mapped = this.keyToIdx.get(targetKey);
+    if (mapped !== undefined && mapped < len && this.nodes[mapped].key === targetKey) {
+      this.lastIdx = mapped;
+      return mapped;
+    }
+    if (this.indexDirty) {
+      this._rebuildIndex();
+      const refreshed = this.keyToIdx.get(targetKey);
+      if (refreshed !== undefined) {
+        this.lastIdx = refreshed;
+        return refreshed;
       }
     }
     return -1;
@@ -134,6 +184,7 @@ export class CrdtClientDoc {
               curDepth += 1;
               if (nextOp.id.clock > this.clock) this.clock = nextOp.id.clock;
               this.seen.add(nextKey);
+              this.keyToIdx.set(nextKey, insertBase + chainNodes.length);
               chainNodes.push({
                 id: { clock: nextOp.id.clock, site: nextOp.id.site },
                 key: nextKey,
@@ -150,6 +201,7 @@ export class CrdtClientDoc {
           }
 
           if (chainNodes.length > 0) {
+            if (insertBase < this.nodes.length) this.indexDirty = true;
             this.nodes.splice(insertBase, 0, ...chainNodes);
             this.lastIdx = insertBase + chainNodes.length - 1;
           }
@@ -197,7 +249,9 @@ export class CrdtClientDoc {
       }
 
       if (op.id.clock > this.clock) this.clock = op.id.clock;
+      if (idx < this.nodes.length) this.indexDirty = true;
       this.seen.add(k);
+      this.keyToIdx.set(k, idx);
       this.nodes.splice(idx, 0, {
         id: { clock: op.id.clock, site: op.id.site },
         key: k,
@@ -296,6 +350,7 @@ export class CrdtClientDoc {
         const id = { clock: this.clock, site };
         const key = opKey(id);
         this.seen.add(key);
+        this.keyToIdx.set(key, insertAt + m);
         ops.push({ op: "insert", id, after: prevId, ch: insChars[m] });
         newNodes[m] = {
           id,
@@ -306,6 +361,7 @@ export class CrdtClientDoc {
         };
         prevId = id;
       }
+      if (insertAt < this.nodes.length) this.indexDirty = true;
       this.nodes.splice(insertAt, 0, ...newNodes);
       this.lastIdx = insertAt + newNodes.length - 1;
       this._drainPending();

@@ -1,11 +1,14 @@
 use crate::layout::FontFamily;
 use anyhow::{Result, anyhow};
 use flate2::read::ZlibDecoder;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, OnceLock};
 
 /// Parsed TrueType (`.ttf`) font metrics, Unicode-to-GlyphID map & binary `glyf`/`loca` subsetter
 /// for compact ISO PDF `/Type0` `/Identity-H` embedding across Courier, Times, and Helvetica styles.
@@ -72,6 +75,30 @@ impl TrueTypeFont {
             STYLE_TTF_CACHE[slot]
                 .get_or_init(|| load_ttf_candidates_for_slot(family, bold, italic))
                 .as_ref()
+        }
+    }
+
+    /// Resolve a TrueType font for `(family, bold, italic)`, preferring user-supplied
+    /// `<scripts-dir>/.workspace/fonts/*.ttf` or `<scripts-dir>/fonts/*.ttf` before OS fallbacks.
+    pub fn load_for_style_in_workspace(
+        scripts_dir: Option<&Path>,
+        family: FontFamily,
+        bold: bool,
+        italic: bool,
+    ) -> Option<Cow<'static, TrueTypeFont>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (scripts_dir, family, bold, italic);
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(dir) = scripts_dir
+                && let Some(custom) = load_workspace_custom_ttf(dir, family, bold, italic)
+            {
+                return Some(Cow::Owned(custom));
+            }
+            Self::load_for_style(family, bold, italic).map(Cow::Borrowed)
         }
     }
 
@@ -369,6 +396,131 @@ impl TrueTypeFont {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+type WorkspaceFontCacheKey = (PathBuf, u64, usize);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn workspace_ttf_cache() -> &'static Mutex<HashMap<WorkspaceFontCacheKey, TrueTypeFont>> {
+    static CACHE: OnceLock<Mutex<HashMap<WorkspaceFontCacheKey, TrueTypeFont>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_workspace_custom_ttf(
+    scripts_dir: &Path,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> Option<TrueTypeFont> {
+    let slot = style_slot_index(family, bold, italic);
+    let candidate_dirs = [
+        scripts_dir.join(".workspace").join("fonts"),
+        scripts_dir.join("fonts"),
+    ];
+
+    let mut best: Option<(i32, PathBuf, u64)> = None;
+    for font_dir in &candidate_dirs {
+        let Ok(rd) = std::fs::read_dir(font_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("ttf") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() < 64 {
+                continue;
+            }
+            let stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let score = score_custom_ttf_name(&stem_lower, family, bold, italic);
+            if best.as_ref().is_none_or(|(best_score, best_path, _)| {
+                score > *best_score || (score == *best_score && path < *best_path)
+            }) {
+                best = Some((score, path, meta.len()));
+            }
+        }
+    }
+
+    let (_, chosen_path, file_len) = best?;
+    let cache_key = (chosen_path.clone(), file_len, slot);
+    if let Ok(guard) = workspace_ttf_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Some(cached.clone());
+    }
+
+    let bytes = std::fs::read(&chosen_path).ok()?;
+    let raw_stem = chosen_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("WorkspaceFont");
+    let clean_ps: String = raw_stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let ps_name = if clean_ps.is_empty() {
+        "WorkspaceFont-Subset".to_string()
+    } else {
+        format!("{}-Subset", clean_ps)
+    };
+    let parsed = TrueTypeFont::parse_named(bytes, &ps_name).ok()?;
+    if let Ok(mut guard) = workspace_ttf_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, parsed.clone());
+    }
+    Some(parsed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn score_custom_ttf_name(stem_lower: &str, family: FontFamily, bold: bool, italic: bool) -> i32 {
+    let is_mono = stem_lower.contains("courier")
+        || stem_lower.contains("mono")
+        || stem_lower.contains("prime")
+        || stem_lower.contains("code");
+    let is_serif = !is_mono
+        && (stem_lower.contains("times")
+            || stem_lower.contains("serif")
+            || stem_lower.contains("garamond")
+            || stem_lower.contains("georgia"));
+    let is_sans = !is_mono
+        && (stem_lower.contains("helvetica")
+            || stem_lower.contains("arial")
+            || stem_lower.contains("sans")
+            || stem_lower.contains("inter"));
+
+    let mut score = match family {
+        FontFamily::Courier if is_mono => 12,
+        FontFamily::Courier if is_serif || is_sans => -4,
+        FontFamily::Times if is_serif => 12,
+        FontFamily::Times if is_mono || is_sans => -4,
+        FontFamily::Helvetica if is_sans => 12,
+        FontFamily::Helvetica if is_mono || is_serif => -4,
+        _ => 3,
+    };
+
+    let has_bold = stem_lower.contains("bold");
+    let has_italic = stem_lower.contains("italic") || stem_lower.contains("oblique");
+    if bold == has_bold {
+        score += 4;
+    }
+    if italic == has_italic {
+        score += 4;
+    }
+    score
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_ttf_candidates_for_slot(
     family: FontFamily,
     bold: bool,
@@ -607,10 +759,15 @@ fn parse_cmap_format12(sub: &[u8]) -> Result<HashMap<u32, u16>> {
             break;
         }
         let start_char = be_u32(sub, off);
-        let end_char = be_u32(sub, off + 4).min(start_char + 0xFFFF);
+        if start_char > 0x10_FFFF {
+            continue;
+        }
+        let end_char = be_u32(sub, off + 4)
+            .min(start_char.saturating_add(0xFFFF))
+            .min(0x10_FFFF);
         let start_gid = be_u32(sub, off + 8);
         for cp in start_char..=end_char {
-            let gid = (start_gid + (cp - start_char)) as u16;
+            let gid = start_gid.wrapping_add(cp - start_char) as u16;
             map.insert(cp, gid);
         }
     }

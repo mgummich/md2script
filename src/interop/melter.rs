@@ -88,9 +88,12 @@ pub fn melt_pdf_to_fountain(pdf_bytes: &[u8]) -> Result<String> {
         classify_page_lines(&lines, &mut body_blocks);
     }
 
-    // Fallback for scanned image-only PDFs via local `pdftotext` or `tesseract` OCR when available
+    // Fallback for compressed `/ObjStm` or scanned `/Image` PDFs via local `pdftotext` when available
     if title_entries.is_empty() && body_blocks.is_empty() {
-        if let Some(ocr_fountain) = try_external_ocr_fallback(pdf_bytes) {
+        let may_need_external = find_subslice(pdf_bytes, b"/ObjStm").is_some()
+            || find_subslice(pdf_bytes, b"/Image").is_some()
+            || find_subslice(pdf_bytes, b"/Font").is_some();
+        if may_need_external && let Some(ocr_fountain) = try_external_ocr_fallback(pdf_bytes) {
             return Ok(ocr_fountain);
         }
         return Err(anyhow!(
@@ -135,6 +138,7 @@ fn run_subprocess_with_timeout(
     });
 
     let start = std::time::Instant::now();
+    let mut poll_ms = 2u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -144,7 +148,8 @@ fn run_subprocess_with_timeout(
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(20);
             }
             Err(_) => {
                 let _ = child.kill();
@@ -604,6 +609,10 @@ fn extract_positioned_fragments(
 }
 
 fn tokenize_content_stream(data: &[u8]) -> Vec<PdfTok> {
+    tokenize_content_stream_bounded(data, 16)
+}
+
+fn tokenize_content_stream_bounded(data: &[u8], remaining_depth: usize) -> Vec<PdfTok> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < data.len() {
@@ -635,28 +644,39 @@ fn tokenize_content_stream(data: &[u8]) -> Vec<PdfTok> {
         if b == b'(' {
             let (raw_bytes, next_i) = read_pdf_literal_bytes(data, i);
             out.push(PdfTok::LiteralBytes(raw_bytes));
-            i = next_i;
+            i = next_i.max(i + 1);
             continue;
         }
         if b == b'[' {
             let mut j = i + 1;
-            let mut depth = 1;
-            while j < data.len() && depth > 0 {
+            let mut depth = 1usize;
+            let mut closed = false;
+            while j < data.len() {
                 if data[j] == b'(' {
                     let (_, nj) = read_pdf_literal_bytes(data, j);
-                    j = nj;
+                    j = nj.max(j + 1);
                     continue;
                 }
                 if data[j] == b'[' {
                     depth += 1;
                 } else if data[j] == b']' {
                     depth -= 1;
+                    if depth == 0 {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
                 }
                 j += 1;
             }
-            let inner = tokenize_content_stream(&data[i + 1..j.saturating_sub(1)]);
+            let inner_end = if closed { j.saturating_sub(1) } else { j };
+            let inner = if remaining_depth > 0 && inner_end > i + 1 {
+                tokenize_content_stream_bounded(&data[i + 1..inner_end], remaining_depth - 1)
+            } else {
+                Vec::new()
+            };
             out.push(PdfTok::Arr(inner));
-            i = j;
+            i = j.max(i + 1);
             continue;
         }
         if b == b'<' && i + 1 < data.len() && data[i + 1] != b'<' {
@@ -666,7 +686,7 @@ fn tokenize_content_stream(data: &[u8]) -> Vec<PdfTok> {
             }
             let hex = &data[i + 1..j];
             out.push(PdfTok::HexBytes(decode_hex_bytes(hex)));
-            i = (j + 1).min(data.len());
+            i = (j + 1).min(data.len()).max(i + 1);
             continue;
         }
         if (b == b'<' && i + 1 < data.len() && data[i + 1] == b'<')
@@ -682,6 +702,12 @@ fn tokenize_content_stream(data: &[u8]) -> Vec<PdfTok> {
             && !matches!(data[i], b'/' | b'(' | b')' | b'[' | b']' | b'<' | b'>')
         {
             i += 1;
+        }
+        // Stray delimiter bytes (`')'`, `']'`, single `'>'`, or trailing `'<'`) stop the word
+        // scan at `start`; always advance `i` by at least 1 byte to guarantee O(N) progress.
+        if i == start {
+            i += 1;
+            continue;
         }
         let word = String::from_utf8_lossy(&data[start..i]).to_string();
         if let Ok(num) = word.parse::<f32>() {
@@ -1050,8 +1076,15 @@ fn emit_dual_right_column(right_lines: &[&MergedLine], blocks: &mut Vec<(String,
 
 #[cfg(test)]
 mod tests {
-    use super::{TempFileGuard, run_subprocess_with_timeout};
+    use super::{TempFileGuard, run_subprocess_with_timeout, tokenize_content_stream};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn content_stream_tokenizer_never_stalls_on_unmatched_delimiters() {
+        let malformed = b"BT ) ] > < [[[[[[[[[[[[[[[[[[[[ (unclosed Tj <41> > ) ] <";
+        let toks = tokenize_content_stream(malformed);
+        assert!(!toks.is_empty());
+    }
 
     #[test]
     fn temp_file_guard_removes_file_on_drop() {

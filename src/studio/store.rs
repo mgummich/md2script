@@ -20,7 +20,7 @@ pub const WORKSPACE_DB_FILENAME: &str = "studio.db";
 /// character operations accumulate for a script.
 const CRDT_COMPACT_OP_THRESHOLD: i64 = 256;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -296,6 +296,9 @@ pub fn open_connection(scripts_dir: &Path) -> Result<Connection> {
         if locked_version < 2 {
             apply_schema_v2(&tx)?;
         }
+        if locked_version < 3 {
+            apply_schema_v3(&tx)?;
+        }
         if locked_version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -345,6 +348,27 @@ fn apply_schema_v2(tx: &Transaction<'_>) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Upgrade a v2 workspace database to v3 idempotently:
+/// Create `workspace_fts` (SQLite FTS5 BM25 full-text index across manuscripts, lookbooks,
+/// and shelf notes) paired with `fts_doc_map` for `O(log N)` rowid updates and deletes.
+fn apply_schema_v3(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fts_doc_map (
+             doc_key   TEXT PRIMARY KEY,
+             fts_rowid INTEGER NOT NULL
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS workspace_fts USING fts5(
+             slug UNINDEXED,
+             kind UNINDEXED,
+             project,
+             title,
+             body,
+             tokenize = 'unicode61'
+         );",
+    )?;
     Ok(())
 }
 
@@ -825,13 +849,14 @@ pub(crate) fn db_load_script_meta(conn: &Connection, slug: &str) -> Result<Scrip
 }
 
 pub(crate) fn db_save_script_meta(
-    conn: &Connection,
+    conn: &mut Connection,
     slug: &str,
     meta: &ScriptWorkspaceMeta,
 ) -> Result<()> {
     let meta_json = serde_json::to_string(meta)?;
     let now = Utc::now().to_rfc3339();
-    conn.execute(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO script_meta (slug, project, episode_code, meta_json, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(slug) DO UPDATE SET
@@ -841,6 +866,38 @@ pub(crate) fn db_save_script_meta(
              updated_at = excluded.updated_at",
         params![slug, meta.project, meta.episode_code, meta_json, now],
     )?;
+    let title: String = tx
+        .query_row(
+            "SELECT COALESCE(title, ?1) FROM script_meta WHERE slug = ?1",
+            params![slug],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| slug.to_string());
+    upsert_fts_doc_tx(
+        &tx,
+        &format!("lookbook:{}", slug),
+        slug,
+        "lookbook",
+        &meta.project,
+        &title,
+        &meta.lookbook_md,
+    )?;
+    let shelf_body: String = meta
+        .shelf
+        .iter()
+        .map(|s| format!("{}\n{}", s.title, s.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    upsert_fts_doc_tx(
+        &tx,
+        &format!("shelf:{}", slug),
+        slug,
+        "shelf",
+        &meta.project,
+        &title,
+        &shelf_body,
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -857,6 +914,7 @@ pub struct ScriptListIndexRow {
 pub struct WorkspaceScriptIndex {
     pub rows: HashMap<String, ScriptListIndexRow>,
     pub dirty_crdt_slugs: HashSet<String>,
+    pub indexed_fts_scripts: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -865,6 +923,26 @@ pub struct ScriptCacheUpdate {
     pub title: String,
     pub size_bytes: u64,
     pub mtime_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsScriptSyncEntry {
+    pub slug: String,
+    pub project: String,
+    pub title: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceSearchHit {
+    pub slug: String,
+    pub kind: String,
+    pub project: String,
+    pub title: String,
+    pub line: usize,
+    pub snippet: String,
 }
 
 /// Fetch `(project, episode_code)` for all scripts in a single indexed scan without
@@ -920,9 +998,20 @@ pub(crate) fn db_load_workspace_script_index(conn: &Connection) -> Result<Worksp
         dirty_crdt_slugs.insert(item?);
     }
 
+    let mut fts_stmt =
+        conn.prepare_cached("SELECT doc_key FROM fts_doc_map WHERE doc_key LIKE 'script:%'")?;
+    let fts_rows = fts_stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut indexed_fts_scripts = HashSet::new();
+    for item in fts_rows {
+        if let Some(slug) = item?.strip_prefix("script:") {
+            indexed_fts_scripts.insert(slug.to_string());
+        }
+    }
+
     Ok(WorkspaceScriptIndex {
         rows,
         dirty_crdt_slugs,
+        indexed_fts_scripts,
     })
 }
 
@@ -979,8 +1068,202 @@ pub(crate) fn db_delete_script_records(conn: &mut Connection, slug: &str) -> Res
         "UPDATE script_meta SET title = NULL, size_bytes = NULL, mtime_ns = NULL WHERE slug = ?1",
         params![slug],
     )?;
+    for kind in ["script", "lookbook", "shelf"] {
+        delete_fts_doc_tx(&tx, &format!("{}:{}", kind, slug))?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+fn delete_fts_doc_tx(tx: &Transaction<'_>, doc_key: &str) -> Result<()> {
+    let existing_rowid: Option<i64> = tx
+        .query_row(
+            "SELECT fts_rowid FROM fts_doc_map WHERE doc_key = ?1",
+            params![doc_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rid) = existing_rowid {
+        tx.execute("DELETE FROM workspace_fts WHERE rowid = ?1", params![rid])?;
+        tx.execute(
+            "DELETE FROM fts_doc_map WHERE doc_key = ?1",
+            params![doc_key],
+        )?;
+    }
+    Ok(())
+}
+
+fn upsert_fts_doc_tx(
+    tx: &Transaction<'_>,
+    doc_key: &str,
+    slug: &str,
+    kind: &str,
+    project: &str,
+    title: &str,
+    body: &str,
+) -> Result<()> {
+    delete_fts_doc_tx(tx, doc_key)?;
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO workspace_fts (slug, kind, project, title, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![slug, kind, project, title, body],
+    )?;
+    let rid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT OR REPLACE INTO fts_doc_map (doc_key, fts_rowid) VALUES (?1, ?2)",
+        params![doc_key, rid],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn db_sync_fts_scripts(
+    conn: &mut Connection,
+    entries: &[FtsScriptSyncEntry],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for entry in entries {
+        tx.execute(
+            "INSERT INTO script_meta
+             (slug, project, episode_code, meta_json, updated_at, title, size_bytes, mtime_ns)
+             VALUES (?1, ?2, NULL, '{}', ?3, ?4, ?5, ?6)
+             ON CONFLICT(slug) DO UPDATE SET
+                 title = excluded.title,
+                 size_bytes = excluded.size_bytes,
+                 mtime_ns = excluded.mtime_ns",
+            params![
+                entry.slug,
+                entry.project,
+                now,
+                entry.title,
+                entry.size_bytes as i64,
+                entry.mtime_ns,
+            ],
+        )?;
+        let effective_project: String = tx
+            .query_row(
+                "SELECT project FROM script_meta WHERE slug = ?1",
+                params![entry.slug],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| entry.project.clone());
+        upsert_fts_doc_tx(
+            &tx,
+            &format!("script:{}", entry.slug),
+            &entry.slug,
+            "script",
+            &effective_project,
+            &entry.title,
+            &entry.content,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn build_fts5_match_expression(raw_query: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    for tok in raw_query.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            tokens.push(trimmed.to_lowercase());
+            if tokens.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let expr = tokens
+        .iter()
+        .map(|t| format!("\"{}\"*", t))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((expr, tokens))
+}
+
+fn locate_line_and_snippet(body: &str, tokens_lower: &[String]) -> (usize, String) {
+    let mut best_line_no = 1usize;
+    let mut best_line_txt = "";
+    let mut best_score = 0usize;
+
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        let hits = tokens_lower
+            .iter()
+            .filter(|t| lower.contains(t.as_str()))
+            .count();
+        if hits > best_score {
+            best_score = hits;
+            best_line_no = idx + 1;
+            best_line_txt = trimmed;
+            if hits == tokens_lower.len() {
+                break;
+            }
+        } else if best_line_txt.is_empty() {
+            best_line_no = idx + 1;
+            best_line_txt = trimmed;
+        }
+    }
+
+    let snippet: String = if best_line_txt.chars().count() > 140 {
+        best_line_txt.chars().take(139).collect::<String>() + "…"
+    } else {
+        best_line_txt.to_string()
+    };
+    (best_line_no, snippet)
+}
+
+pub(crate) fn db_search_workspace(
+    conn: &Connection,
+    raw_query: &str,
+    project_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<WorkspaceSearchHit>> {
+    let Some((match_expr, tokens)) = build_fts5_match_expression(raw_query) else {
+        return Ok(Vec::new());
+    };
+    let clean_proj = project_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let capped_limit = limit.clamp(1, 100) as i64;
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT slug, kind, project, title, body
+         FROM workspace_fts
+         WHERE workspace_fts MATCH ?1
+           AND (?2 IS NULL OR project = ?2 COLLATE NOCASE)
+         ORDER BY bm25(workspace_fts, 0.0, 0.0, 2.0, 5.0, 1.0)
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![match_expr, clean_proj, capped_limit], |row| {
+        let slug: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let project: String = row.get(2)?;
+        let title: String = row.get(3)?;
+        let body: String = row.get(4)?;
+        let (line, snippet) = locate_line_and_snippet(&body, &tokens);
+        Ok(WorkspaceSearchHit {
+            slug,
+            kind,
+            project,
+            title,
+            line,
+            snippet,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub(crate) fn db_insert_snapshot(

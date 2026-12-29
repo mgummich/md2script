@@ -1970,22 +1970,31 @@ async fn sqlite_v1_to_v2_migration_and_script_list_cache_invalidation() {
     .await
     .unwrap();
 
-    // 2. Opening via store::with_db must seamlessly upgrade v1 -> v2 while preserving data
-    let (user_ver, has_username_idx) = md2script::store::with_db(&tmp_dir, |conn| {
+    // 2. Opening via store::with_db must seamlessly upgrade v1 -> v2 -> v3 while preserving data
+    let (user_ver, has_username_idx, has_fts_table) = md2script::store::with_db(&tmp_dir, |conn| {
         let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         let idx_exists: i64 = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_username')",
             [],
             |r| r.get(0),
         )?;
-        Ok((ver, idx_exists != 0))
+        let fts_exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_fts')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((ver, idx_exists != 0, fts_exists != 0))
     })
     .await
     .unwrap();
-    assert_eq!(user_ver, 2);
+    assert_eq!(user_ver, 3);
     assert!(
         has_username_idx,
         "Expected idx_sessions_username index after v2 migration"
+    );
+    assert!(
+        has_fts_table,
+        "Expected workspace_fts virtual table after v3 migration"
     );
 
     // 3. First GET /api/scripts populates cached (title, size_bytes, mtime_ns) while preserving v1 project/episode_code
@@ -2048,4 +2057,498 @@ async fn sqlite_v1_to_v2_migration_and_script_list_cache_invalidation() {
     assert_eq!(ep_2["episode_code"], "S01E02");
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+#[tokio::test]
+async fn fts5_workspace_search_etag_gzip_rate_limit_custom_ttf_and_breakdown_end_to_end() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("md2script_all8_test_{}", uuid::Uuid::new_v4()));
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    ensure_scripts_dir(&tmp_dir).await.unwrap();
+
+    let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("nonexistent_web_override"));
+    state.auth_token = None;
+    let app = build_router(state);
+
+    // 1. Web Worker asset + Gzip pre-compression + ETag / 304 Not Modified
+    let worker_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/wasm_worker.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker_res.status(), StatusCode::OK);
+
+    let gz_wasm_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/engine.wasm")
+                .header(header::ACCEPT_ENCODING, "br, gzip;q=0.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_wasm_res.status(), StatusCode::OK);
+    assert_eq!(
+        gz_wasm_res
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let wasm_etag = gz_wasm_res
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header present")
+        .to_string();
+    let gz_bytes = to_bytes(gz_wasm_res.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        gz_bytes.len() < 350_000,
+        "Expected gzipped WASM < 350 KB, got {} bytes",
+        gz_bytes.len()
+    );
+    let mut gunzipped = Vec::new();
+    GzDecoder::new(&gz_bytes[..])
+        .read_to_end(&mut gunzipped)
+        .unwrap();
+    assert_eq!(&gunzipped[..4], b"\0asm");
+
+    let not_mod_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/engine.wasm")
+                .header(header::IF_NONE_MATCH, &wasm_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod_res.status(), StatusCode::NOT_MODIFIED);
+    let empty_304 = to_bytes(not_mod_res.into_body(), 1024).await.unwrap();
+    assert!(empty_304.is_empty());
+
+    // 2. SQLite FTS5 Workspace-Wide Full-Text Search across Scripts, Lookbooks & Shelf Notes
+    let ep_script = "Title: SUBGLACIAL PROTOCOL\n\nINT. ICE CORE VAULT - NIGHT\n\n[[prop: Vintage Geiger Counter, Titanium Flare Gun]]\n[[vfx: Aurora Rift]]\n[[wardrobe: Expedition Parka]]\n\nNADIA\nCalibrate the magnetosphere chronometer now!\n";
+    let save_ep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/scripts/ep-101")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": ep_script,
+                        "project": "Horizon Series"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_ep.status(), StatusCode::OK);
+
+    let meta_payload = md2script::workspace::ScriptWorkspaceMeta {
+        project: "Horizon Series".to_string(),
+        episode_code: Some("S01E01".to_string()),
+        lookbook_md: "# Horizon Bible\n\nThe Pelagic Resonator hums at forty hertz.".to_string(),
+        shelf: vec![md2script::workspace::ShelfItem {
+            id: "sh1".to_string(),
+            kind: "cut".to_string(),
+            title: "Deleted Submarine Scene".to_string(),
+            content: "Bathyscaphe depressurization sequence.".to_string(),
+            done: false,
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+        }],
+        ..Default::default()
+    };
+    let put_meta = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/scripts/ep-101/meta")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&meta_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_meta.status(), StatusCode::OK);
+
+    for (q_term, expected_kind) in [
+        ("chronometer", "script"),
+        ("Pelagic Resonator", "lookbook"),
+        ("Bathyscaphe", "shelf"),
+    ] {
+        let s_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/search?q={}", q_term.replace(' ', "%20")))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s_res.status(), StatusCode::OK);
+        let s_val: serde_json::Value =
+            serde_json::from_slice(&to_bytes(s_res.into_body(), 65536).await.unwrap()).unwrap();
+        let hits = s_val["results"].as_array().unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h["slug"] == "ep-101" && h["kind"] == expected_kind),
+            "Expected FTS5 hit for '{}' in kind '{}', got {:?}",
+            q_term,
+            expected_kind,
+            hits
+        );
+    }
+
+    // Punctuation-heavy FTS5 query must never throw a SQLite syntax error
+    let punct_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?q=%22INT.%20AND%2FOR%20chronom%3F%21")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(punct_res.status(), StatusCode::OK);
+
+    // 3. Structured AD Department Breakdown Tags & /api/reports/breakdown (CSV & PDF)
+    let parse_bd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/parse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": ep_script }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse_bd.status(), StatusCode::OK);
+    let parsed_bd: ParseResponse =
+        serde_json::from_slice(&to_bytes(parse_bd.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(parsed_bd.analytics.breakdown_items.len(), 4);
+
+    let bd_csv_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/reports/breakdown?format=csv")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": ep_script }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bd_csv_res.status(), StatusCode::OK);
+    let bd_csv = String::from_utf8_lossy(&to_bytes(bd_csv_res.into_body(), 65536).await.unwrap())
+        .into_owned();
+    assert!(bd_csv.contains("Props,Vintage Geiger Counter"));
+    assert!(bd_csv.contains("VFX,Aurora Rift"));
+    assert!(bd_csv.contains("Wardrobe,Expedition Parka"));
+
+    let bd_pdf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/reports/breakdown?format=pdf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": ep_script }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bd_pdf_res.status(), StatusCode::OK);
+    let bd_pdf = to_bytes(bd_pdf_res.into_body(), 512 * 1024).await.unwrap();
+    assert!(bd_pdf.starts_with(b"%PDF-1.4\n"));
+
+    // 4. Custom Workspace TrueType Font (.workspace/fonts/*.ttf) Discovery & Subsetting
+    if let Some(sys_ttf) = md2script::ttf_img::TrueTypeFont::load_system_unicode_monospace() {
+        let custom_fonts_dir = tmp_dir.join(".workspace").join("fonts");
+        tokio::fs::create_dir_all(&custom_fonts_dir).await.unwrap();
+        tokio::fs::write(
+            custom_fonts_dir.join("StudioCustomMono.ttf"),
+            &sys_ttf.raw_ttf,
+        )
+        .await
+        .unwrap();
+
+        let custom_pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "content": "INT. DOME - NIGHT\n\nNADIA\nПривет из студии!\n",
+                            "options": { "include_title_page": false }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_pdf_res.status(), StatusCode::OK);
+        let custom_pdf = to_bytes(custom_pdf_res.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&custom_pdf).contains("/StudioCustomMono-Subset"),
+            "Expected custom workspace TTF PostScript name in PDF"
+        );
+    }
+
+    // 5. Brute-Force Login Rate Limiting (429 Too Many Requests after 8 failed attempts)
+    let create_u = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "shielded_admin",
+                        "password": "ultra-strong-pass",
+                        "role": "admin"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_u.status(), StatusCode::OK);
+
+    for attempt in 1..=8 {
+        let bad_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "203.0.113.77")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "username": "shielded_admin",
+                            "password": format!("wrong-guess-{}", attempt)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let throttled_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "203.0.113.77")
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": "shielded_admin",
+                        "password": "ultra-strong-pass"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(throttled_login.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+#[test]
+fn property_fuzz_parser_pdf_melter_truetype_and_n_peer_crdt_convergence() {
+    use std::collections::HashMap;
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            if upper <= 1 {
+                0
+            } else {
+                (self.next() as usize) % upper
+            }
+        }
+    }
+
+    let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+
+    // 1. Fuzz Fountain parser, layout engine, analytics, and PDF writer across 150 adversarial inputs
+    let tokens = [
+        "\n",
+        "\r\n",
+        "INT. ",
+        "EXT. VAULT - NIGHT #12A#\n",
+        "NADIA (V.O.)\n",
+        "TOMAS ^\n",
+        "(whispering)\n",
+        "[[prop: Geiger, Flare]]",
+        "/* unclosed boneyard",
+        "*/",
+        "**_nested_*_",
+        "> CENTERED <\n",
+        "=== ",
+        "# Act I\n= Synopsis\n",
+        "![img](/api/assets/../../etc/passwd)\n",
+        "Привет Καλημέρα 🎬 — “… ”\n",
+        "Title: Fuzz\nAuthor:\n    Jane\n\n",
+    ];
+    let empty_groups = HashMap::new();
+    for round in 0..150 {
+        let piece_count = 1 + rng.range(28);
+        let mut fuzz_doc = String::new();
+        for _ in 0..piece_count {
+            if rng.range(5) == 0 {
+                let b = (rng.next() & 0x7f) as u8;
+                fuzz_doc.push(b as char);
+            } else {
+                fuzz_doc.push_str(tokens[rng.range(tokens.len())]);
+            }
+        }
+        let parsed = parse_fountain(&fuzz_doc);
+        let mut opts = md2script::layout::LayoutOptions::default();
+        if round % 3 == 1 {
+            opts.script_mode = md2script::layout::ScriptMode::Novel;
+        } else if round % 3 == 2 {
+            opts.script_mode = md2script::layout::ScriptMode::MulticamSitcom;
+        }
+        let laid = md2script::layout::layout_script(&parsed, opts);
+        let _analytics = md2script::analytics::analyze_script(&parsed, &laid, &empty_groups);
+        if round % 10 == 0 {
+            let pdf = md2script::pdf::render_pdf_with_assets(&laid, None);
+            assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        }
+    }
+
+    // 2. Fuzz PDF CMap/stream melter & TrueType SFNT binary parser across malformed byte buffers
+    for round in 0..180 {
+        let len = rng.range(512);
+        let mut buf = Vec::with_capacity(len + 32);
+        if round % 2 == 0 {
+            buf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n2 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+        }
+        for _ in 0..len {
+            buf.push((rng.next() & 0xff) as u8);
+        }
+        if round % 3 == 0 {
+            buf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        let _ = md2script::interop::import_any_to_fountain("fuzz.pdf", &buf);
+        let _ = md2script::ttf_img::TrueTypeFont::parse(buf);
+    }
+
+    // 3. Property test: 4-peer concurrent out-of-order RGA CRDT convergence + compact JSON + tombstone GC
+    let alphabet = ['A', 'B', 'C', ' ', '\n', '!', 'x', 'y', 'z', 'Ω'];
+    for schedule in 0..35 {
+        let base = format!("INT. ROOM {} - NIGHT\n\nARIA\nHold steady.\n", schedule);
+        let mut peers: Vec<md2script::crdt::CrdtDoc> = (0..4)
+            .map(|_| md2script::crdt::CrdtDoc::from_initial_text(&base))
+            .collect();
+        let site_names = ["peer_a", "peer_b", "peer_c", "peer_d"];
+        let mut all_ops: Vec<md2script::crdt::CrdtOp> = Vec::new();
+
+        // Each peer independently performs 2 local edits (random deletions + insertions)
+        for p_idx in 0..4 {
+            for _ in 0..2 {
+                let cur: Vec<char> = peers[p_idx].text().chars().collect();
+                let mut mutated = cur.clone();
+                if !mutated.is_empty() && rng.range(2) == 0 {
+                    let del_at = rng.range(mutated.len());
+                    let del_n = (1 + rng.range(4)).min(mutated.len() - del_at);
+                    mutated.drain(del_at..del_at + del_n);
+                }
+                let ins_at = rng.range(mutated.len() + 1);
+                let ins_len = 1 + rng.range(5);
+                for k in 0..ins_len {
+                    mutated.insert(ins_at + k, alphabet[rng.range(alphabet.len())]);
+                }
+                let next_str: String = mutated.into_iter().collect();
+                let generated = peers[p_idx].local_edit_to_text(site_names[p_idx], &next_str);
+                all_ops.extend(generated);
+            }
+        }
+
+        // Deliver `all_ops` to every peer under a DIFFERENT random permutation + duplicate deliveries!
+        for peer in &mut peers {
+            let mut shuffled = all_ops.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = rng.range(i + 1);
+                shuffled.swap(i, j);
+            }
+            // Duplicate a subset of ops to verify idempotence
+            if let Some(first_few) = shuffled.get(..shuffled.len().min(5)).map(|s| s.to_vec()) {
+                shuffled.extend(first_few);
+            }
+            peer.apply_ops(&shuffled);
+        }
+
+        let converged = peers[0].text();
+        for (idx, peer) in peers.iter_mut().enumerate().skip(1) {
+            assert_eq!(
+                peer.text(),
+                converged,
+                "CRDT peer {} diverged on schedule {}",
+                idx,
+                schedule
+            );
+            let snap = serde_json::to_string(peer).unwrap();
+            let mut restored: md2script::crdt::CrdtDoc = serde_json::from_str(&snap).unwrap();
+            assert_eq!(restored.text(), converged);
+            let _ = restored.compact_tombstones();
+            assert_eq!(restored.tombstone_count(), 0);
+            assert_eq!(restored.text(), converged);
+        }
+    }
 }

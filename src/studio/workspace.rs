@@ -1,5 +1,6 @@
 use crate::crdt::{CrdtDoc, CrdtOp};
 use crate::layout::CustomPdfPage;
+pub use crate::store::{FtsScriptSyncEntry, WorkspaceSearchHit};
 use crate::store::{
     HydratedCrdtRoom, ScriptCacheUpdate, WorkspaceScriptIndex, db_append_crdt_ops,
     db_checkpoint_crdt_for_disk, db_delete_script_records, db_delete_share, db_delete_user,
@@ -8,8 +9,8 @@ use crate::store::{
     db_load_all_shares, db_load_script_meta, db_load_script_project_summaries, db_load_sessions,
     db_load_sprints, db_load_users, db_load_workspace_script_index, db_pending_crdt_op_count,
     db_record_sprint, db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share,
-    db_revoke_session, db_save_script_meta, db_save_sprints_full, db_upsert_script_cache_entries,
-    db_upsert_user, with_db,
+    db_revoke_session, db_save_script_meta, db_save_sprints_full, db_search_workspace,
+    db_sync_fts_scripts, db_upsert_script_cache_entries, db_upsert_user, with_db,
 };
 use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
@@ -729,6 +730,28 @@ pub async fn upsert_script_cache_entries(
         db_upsert_script_cache_entries(conn, &entries)
     })
     .await
+}
+
+pub async fn sync_fts_scripts(scripts_dir: &Path, entries: Vec<FtsScriptSyncEntry>) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    with_db(scripts_dir, move |conn| db_sync_fts_scripts(conn, &entries)).await
+}
+
+pub async fn search_workspace(
+    scripts_dir: &Path,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+) -> Vec<WorkspaceSearchHit> {
+    let q = query.to_string();
+    let proj = project.map(ToOwned::to_owned);
+    with_db(scripts_dir, move |conn| {
+        db_search_workspace(conn, &q, proj.as_deref(), limit)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn delete_script_workspace_records(scripts_dir: &Path, slug: &str) -> Result<()> {

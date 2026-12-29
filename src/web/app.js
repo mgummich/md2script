@@ -19,6 +19,7 @@ import {
   openSidesModal,
   openSprintsModal,
   openCommandPalette,
+  openWorkspaceSearchModal,
   openLoginModal,
   openUsersAndSharesModal,
 } from "./modals.js";
@@ -80,6 +81,7 @@ const state = {
   activeLine: 1,
   zoomMode: "0.95",
   parseTimer: null,
+  parseSeq: 0,
   metaSaveTimer: null,
   autosaveTimer: null,
   // Auth
@@ -685,13 +687,27 @@ function scheduleParse(immediate = false) {
 }
 
 async function runParse() {
+  const seq = ++state.parseSeq;
   const content = els.editor.value;
   const options = getLayoutOptions();
+  const characterGroups = state.meta.character_groups || {};
   const t0 = performance.now();
   try {
     let data = null;
-    let engineTag = "Rust";
-    try {
+    let engineTag = "WASM Worker";
+
+    // Primary path: parse, paginate, and analyze off-main-thread via Web Worker WASM engine
+    // whenever no server-stored snapshot comparison is active.
+    if (!state.compareSnapshotId) {
+      data = await wasmParseOffline({
+        content,
+        options,
+        character_groups: characterGroups,
+      });
+    }
+
+    // Fallback or server-side snapshot diff path:
+    if (!data) {
       const res = await apiFetch("/api/parse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -700,20 +716,15 @@ async function runParse() {
           options,
           script_id: state.currentId,
           compare_snapshot_id: state.compareSnapshotId,
-          character_groups: state.meta.character_groups || {},
+          character_groups: characterGroups,
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json();
-    } catch (netErr) {
-      data = await wasmParseOffline({
-        content,
-        options,
-        character_groups: state.meta.character_groups || {},
-      });
-      if (!data) throw netErr;
-      engineTag = "WASM Offline";
+      engineTag = "Rust";
     }
+
+    if (seq !== state.parseSeq) return;
     const dt = (performance.now() - t0).toFixed(1);
 
     state.laidOut = data;
@@ -2388,6 +2399,17 @@ function getPaletteActions() {
     },
     triggerImport: () => document.getElementById("file-import-input").click(),
     openFindBar: () => openFindBar(false),
+    openWorkspaceSearch: () =>
+      openWorkspaceSearchModal(async (hit) => {
+        if (hit.slug && hit.slug !== state.currentId) {
+          await openSavedScript(hit.slug);
+        }
+        if (hit.kind === "lookbook") {
+          switchWorkspaceView("lookbook");
+        } else if (hit.line) {
+          jumpToLineAndPreview(hit.line);
+        }
+      }),
     openUsersAndShares: () =>
       openUsersAndSharesModal({
         scriptId: state.currentId,
@@ -2786,6 +2808,9 @@ function bindEvents() {
     } else if (mod && k === "k") {
       e.preventDefault();
       openCommandPalette(actions);
+    } else if (mod && e.shiftKey && k === "f") {
+      e.preventDefault();
+      actions.openWorkspaceSearch();
     } else if (mod && k === "f") {
       e.preventDefault();
       openFindBar(false);
