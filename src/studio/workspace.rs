@@ -916,18 +916,20 @@ pub async fn pending_crdt_journal_ops(scripts_dir: &Path, script_id: &str) -> us
 async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {
     if tokio::fs::metadata(scripts_dir.join(".git")).await.is_err() {
         let _ = Command::new("git")
-            .arg("init")
+            .args(["-c", "safe.directory=*", "init"])
             .current_dir(scripts_dir)
             .output()
             .await;
     }
     let _ = Command::new("git")
-        .args(["add", "-A"])
+        .args(["-c", "safe.directory=*", "add", "-A"])
         .current_dir(scripts_dir)
         .output()
         .await;
     let _ = Command::new("git")
         .args([
+            "-c",
+            "safe.directory=*",
             "-c",
             "user.name=md2script",
             "-c",
@@ -942,7 +944,7 @@ async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {
         .await
         .ok()?;
     let rev = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+        .args(["-c", "safe.directory=*", "rev-parse", "--short", "HEAD"])
         .current_dir(scripts_dir)
         .output()
         .await

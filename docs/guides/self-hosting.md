@@ -6,7 +6,7 @@
 
 ## Docker Compose Deployment
 
-The repository ships with a multi-stage Alpine `Dockerfile` (including `git` for draft snapshots, `font-liberation`/`font-dejavu` TrueType metrics for Unicode subsetting, and `poppler-utils` for `pdftotext` PDF Melter fallback) and `docker-compose.yml`:
+The repository ships with a hardened multi-stage Alpine `Dockerfile` (non-root `md2script` user, `apk` stripped from runtime, `git` for draft snapshots, and the 12 `Liberation*.ttf` TrueType fonts for Unicode PDF subsetting without `libpoppler` C++ attack surface) and a least-privilege `docker-compose.yml`:
 
 ```yaml
 services:
@@ -21,6 +21,13 @@ services:
       # Optional static service token (in addition to or instead of Argon2id UI users):
       # MD2SCRIPT_AUTH_TOKEN: "replace-with-openssl-rand-hex-32"
       RUST_LOG: info
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 ```
 

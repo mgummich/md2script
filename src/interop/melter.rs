@@ -20,6 +20,9 @@ struct MelterRegexes {
     obj_ref: Regex,
     kids: Regex,
     font_bind: Regex,
+    obj_stm: Regex,
+    obj_stm_n: Regex,
+    obj_stm_first: Regex,
 }
 
 static MELTER_REGEXES: OnceLock<MelterRegexes> = OnceLock::new();
@@ -38,6 +41,9 @@ fn regexes() -> &'static MelterRegexes {
         obj_ref: Regex::new(r"(\d+)\s+\d+\s+R").unwrap(),
         kids: Regex::new(r"/Kids\s*\[([^\]]+)\]").unwrap(),
         font_bind: Regex::new(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R").unwrap(),
+        obj_stm: Regex::new(r"/Type\s*/ObjStm\b").unwrap(),
+        obj_stm_n: Regex::new(r"/N\s+(\d+)").unwrap(),
+        obj_stm_first: Regex::new(r"/First\s+(\d+)").unwrap(),
     })
 }
 
@@ -215,7 +221,74 @@ fn parse_pdf_objects(pdf: &[u8]) -> HashMap<usize, Vec<u8>> {
             map.insert(id, pdf[body_start..body_start + rel_end].to_vec());
         }
     }
+    unpack_pdf_object_streams(&mut map);
     map
+}
+
+/// Unpack ISO 32000-1 §7.5.7 PDF 1.5+ `/Type /ObjStm` compressed object streams in pure Rust
+/// so modern third-party PDFs melt natively without requiring external `poppler-utils`.
+fn unpack_pdf_object_streams(objects: &mut HashMap<usize, Vec<u8>>) {
+    let rx = regexes();
+    let stm_bodies: Vec<Vec<u8>> = objects
+        .values()
+        .filter(|body| {
+            let hdr_end = find_subslice(body, b"stream").unwrap_or(body.len());
+            rx.obj_stm
+                .is_match(&String::from_utf8_lossy(&body[..hdr_end]))
+        })
+        .cloned()
+        .collect();
+
+    for body in stm_bodies {
+        let Some(hdr_end) = find_subslice(&body, b"stream") else {
+            continue;
+        };
+        let hdr = String::from_utf8_lossy(&body[..hdr_end]);
+        let Some(n_count) = rx
+            .obj_stm_n
+            .captures(&hdr)
+            .and_then(|c| c[1].parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(first_off) = rx
+            .obj_stm_first
+            .captures(&hdr)
+            .and_then(|c| c[1].parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(decoded) = decode_pdf_stream(&body) else {
+            continue;
+        };
+        if n_count == 0 || n_count > 4096 || first_off > decoded.len() {
+            continue;
+        }
+        let header_nums: Vec<usize> = String::from_utf8_lossy(&decoded[..first_off])
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<usize>().ok())
+            .collect();
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(n_count);
+        for &[obj_id, rel_off] in header_nums.as_chunks::<2>().0.iter().take(n_count) {
+            let abs_off = first_off.saturating_add(rel_off);
+            if abs_off <= decoded.len() {
+                pairs.push((obj_id, abs_off));
+            }
+        }
+        pairs.sort_by_key(|&(_, off)| off);
+        for idx in 0..pairs.len() {
+            let (obj_id, start) = pairs[idx];
+            let end = pairs
+                .get(idx + 1)
+                .map(|&(_, next_off)| next_off)
+                .unwrap_or(decoded.len());
+            if start <= end && end <= decoded.len() {
+                objects
+                    .entry(obj_id)
+                    .or_insert_with(|| decoded[start..end].to_vec());
+            }
+        }
+    }
 }
 
 /// Parse `/ToUnicode` CMap streams (`beginbfchar` & `beginbfrange`) across all PDF font objects.
@@ -383,6 +456,8 @@ fn collect_page_streams_and_cmaps(
     page_streams
 }
 
+const MAX_PDF_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+
 fn decode_pdf_stream(obj: &[u8]) -> Option<Vec<u8>> {
     let stream_pos = find_subslice(obj, b"stream")?;
     let mut data_start = stream_pos + 6;
@@ -400,9 +475,13 @@ fn decode_pdf_stream(obj: &[u8]) -> Option<Vec<u8>> {
 
     let dict_str = String::from_utf8_lossy(&obj[..stream_pos]);
     if dict_str.contains("FlateDecode") {
-        let mut decoder = ZlibDecoder::new(raw);
+        let decoder = ZlibDecoder::new(raw);
         let mut out = Vec::new();
-        if decoder.read_to_end(&mut out).is_ok() {
+        if decoder
+            .take(MAX_PDF_STREAM_BYTES)
+            .read_to_end(&mut out)
+            .is_ok()
+        {
             return Some(out);
         }
     }
@@ -1112,5 +1191,47 @@ mod tests {
             t0.elapsed() < Duration::from_secs(2),
             "subprocess must be killed promptly on timeout"
         );
+    }
+
+    #[test]
+    fn melts_pdf_15_compressed_object_stream_without_external_tools() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        // Pack `/Pages` (obj 1) and `/Page` (obj 2) inside a Flate-compressed `/Type /ObjStm` (obj 10)
+        let obj1 = b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>";
+        let obj2 = b"<< /Type /Page /Parent 1 0 R /Contents 3 0 R >>";
+        let header = format!("1 0 2 {} ", obj1.len());
+        let mut stm_plain = Vec::new();
+        stm_plain.extend_from_slice(header.as_bytes());
+        stm_plain.extend_from_slice(obj1);
+        stm_plain.extend_from_slice(obj2);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&stm_plain).unwrap();
+        let stm_compressed = enc.finish().unwrap();
+
+        let content_stream = b"BT /F1 12 Tf 108 700 Td (INT. OBJSTM VAULT - NIGHT) Tj 0 -24 Td 158 0 Td (NADIA) Tj -86 -12 Td (Pure Rust decompression works.) Tj ET";
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.5\n10 0 obj\n");
+        write!(
+            &mut pdf,
+            "<< /Type /ObjStm /N 2 /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+            header.len(),
+            stm_compressed.len()
+        )
+        .unwrap();
+        pdf.extend_from_slice(&stm_compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n3 0 obj\n");
+        write!(&mut pdf, "<< /Length {} >>\nstream\n", content_stream.len()).unwrap();
+        pdf.extend_from_slice(content_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let fountain = super::melt_pdf_to_fountain(&pdf).expect("ObjStm PDF 1.5 should melt");
+        assert!(fountain.contains("INT. OBJSTM VAULT - NIGHT"));
+        assert!(fountain.contains("NADIA"));
+        assert!(fountain.contains("Pure Rust decompression works."));
     }
 }
