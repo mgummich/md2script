@@ -980,12 +980,19 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
         _ => return Err(anyhow!("Unsupported PNG color type")),
     };
 
-    let mut zlib = ZlibDecoder::new(&idat_compressed[..]);
-    let mut raw = Vec::new();
-    zlib.read_to_end(&mut raw)?;
-
+    // The size comes from the file itself, so bound it before allocating anything from it.
+    const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
+    let raw_bytes = (u64::from(width) * bpp as u64 + 1).saturating_mul(u64::from(height));
+    if raw_bytes > MAX_RAW_BYTES {
+        return Err(anyhow!("PNG image is too large"));
+    }
     let stride = width as usize * bpp;
-    let expected = (stride + 1) * height as usize;
+    let expected = raw_bytes as usize;
+
+    let mut raw = Vec::new();
+    ZlibDecoder::new(&idat_compressed[..])
+        .take(raw_bytes)
+        .read_to_end(&mut raw)?;
     if raw.len() < expected {
         return Err(anyhow!("Truncated PNG IDAT stream"));
     }

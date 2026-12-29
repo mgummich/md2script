@@ -2,7 +2,9 @@ services:
   md2script:
     build: .
     ports:
-      - "3000:3000"
+      # This machine only: login is off until the first account exists. Create one before
+      # publishing on other interfaces.
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./scripts:/data/scripts
       - ./plugins:/data/plugins

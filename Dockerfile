@@ -7,8 +7,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 ENV CARGO_PROFILE_RELEASE_LTO=true \
-    CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-    CARGO_PROFILE_RELEASE_PANIC=abort
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=z
 RUN cargo build --release --locked --bin md2script
 
 FROM alpine:3.20

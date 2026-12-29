@@ -208,7 +208,9 @@ pub async fn run_cli() -> Result<()> {
             if let Some(tok) = auth_token {
                 state.auth_token = Some(tok);
             }
-            let has_users = has_any_users(&scripts_dir).await;
+            let has_users = has_any_users(&scripts_dir)
+                .await
+                .context("Failed to read user accounts")?;
             let auth_enabled = state.auth_token.is_some() || has_users;
             let app = build_router(state.with_watcher());
 
@@ -226,7 +228,11 @@ pub async fn run_cli() -> Result<()> {
             if auth_enabled {
                 println!("Authentication: ENABLED (multi-user accounts / Bearer token)");
             }
-            axum::serve(listener, app).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await?;
         }
         Commands::Export {
             input,

@@ -38,12 +38,12 @@ Public endpoints that do **not** require a studio login:
 | Method & Path | Role | Description |
 | :--- | :--- | :--- |
 | `GET /api/scripts` | `viewer`+ | Lists saved manuscripts sorted by `project` and `updated_unix`. |
-| `POST /api/scripts` | `editor`+ | Body `{ "id"?, "content", "project"? }`. Creates/saves a manuscript. |
+| `POST /api/scripts` | `editor`+ | Body `{ "id"?, "content", "project"?, "create"?, "live"?, "base_content"? }`. Saves a manuscript. With `"create": true` it never overwrites: if the name is taken, the response `id` is a free one (`beta-2`). |
 | `GET /api/scripts/{id}` | `viewer`+ | Loads `{ "id", "filename", "title", "content", "meta" }` (with automatic CRDT crash-journal recovery). |
-| `PUT /api/scripts/{id}` | `editor`+ | Updates manuscript content on disk and checkpoints the CRDT journal. |
+| `PUT /api/scripts/{id}` | `editor`+ | Same body as `POST`. Saves the manuscript, checkpoints the CRDT journal, and returns the stored text. `base_content` is the text you started from; edits others made since then are merged instead of replaced. `"live": true` means you are connected to the script's room, whose text is saved instead of `content`. |
 | `DELETE /api/scripts/{id}` | `editor`+ | Deletes manuscript file and cleans up room, CRDT journal, and share records. |
 | `GET /api/scripts/{id}/meta` | `viewer`+ | Returns `ScriptWorkspaceMeta` (`project`, `episode_code`, `shelf`, `lookbook_md`, `character_groups`, `review_threads`, `custom_pages`, `custom_themes`). |
-| `PUT /api/scripts/{id}/meta` | `editor`+ | Saves updated `ScriptWorkspaceMeta` to SQLite. |
+| `PUT /api/scripts/{id}/meta` | `editor`+ | Body is a `ScriptWorkspaceMeta` plus optional `base` (the metadata you started from) and `client_id`. With `base`, only your changes are applied to the stored version. Returns the merged result and sends `meta_sync` to the room. |
 | `GET /api/scripts/{id}/snapshots` | `viewer`+ | Lists `SnapshotSummary` entries without loading full manuscript blobs. |
 | `POST /api/scripts/{id}/snapshots` | `editor`+ | Body `{ "label", "revision_color"?, "content" }`. Commits to `scripts/.git` and stores snapshot in SQLite. |
 | `GET /api/scripts/{id}/snapshots/{snap_id}` | `viewer`+ | Returns full `SnapshotRecord` including historical `content`. |
@@ -73,15 +73,20 @@ Public endpoints that do **not** require a studio login:
 
 ## Real-Time WebSocket Protocol (`/api/ws/{id}`)
 
-Connect to `ws://host/api/ws/<script-slug>?token=<sess_token>`:
+Connect to `ws://host/api/ws/<script-id>?token=<sess_token>`. Browsers must connect from the studio's own origin; a different `Origin` gets `403`.
+
+Character ids are only valid within one **epoch**. A bulk replacement starts a new epoch, so every edit names the epoch it was made in. The server answers each edit with exactly one message whose `ack` is the sender's `connection` id. `RoomSync` in `src/web/crdt_client.js` is the reference client.
 
 1. **Server Welcome (`joined`)**:
    ```json
    {
      "type": "joined",
      "room": "the-glass-horizon",
+     "connection": "5f0c…",
+     "can_write": true,
      "peers": 2,
      "revision": 14,
+     "epoch": "9b1e…",
      "cursors": [],
      "crdt_state": { "clock": 1842, "sites": ["0", "client-7f2a"], "compact_nodes": [[1, 0, "I", 0, 1]] }
    }
@@ -91,21 +96,25 @@ Connect to `ws://host/api/ws/<script-slug>?token=<sess_token>`:
    {
      "type": "crdt_ops",
      "sender": "client-7f2a",
+     "epoch": "9b1e…",
      "ops": [
        { "op": "insert", "id": { "clock": 1843, "site": "client-7f2a" }, "after": { "clock": 1842, "site": "0" }, "ch": "!" },
        { "op": "delete", "target": { "clock": 120, "site": "0" } }
      ]
    }
    ```
-3. **Line-Level 3-Way Fallback (`content_sync`)** *(for bulk replacements/imports)*:
+   The server adds `ack`, `revision` and `rebased`. Edits from a recent older epoch are rebased onto the current text (`"rebased": true`; the sender must apply them too). If the epoch is too old, the server closes the socket and the client rejoins.
+3. **Whole-Text Replacement (`content_sync`)** *(bulk pastes, and offline edits after a reconnect)*:
    ```json
    {
      "type": "content_sync",
      "sender": "client-7f2a",
-     "base_revision": 14,
+     "epoch": "client-7f2a-1",
+     "base_content": "Title: ...\n",
      "content": "Title: ...\n"
    }
    ```
+   The sender picks an unused `epoch`. `base_content` is the text before the change; edits by others since then are merged line by line. If that changed the result, the broadcast has `"merged": true` and a new epoch, and the sender must adopt it too.
 4. **Live Collaborator Cursors (`cursor_move` -> `cursors`)**:
    ```json
    {
@@ -117,9 +126,12 @@ Connect to `ws://host/api/ws/<script-slug>?token=<sess_token>`:
      "col": 12
    }
    ```
-5. **Metadata Refresh Notification (`meta_sync`)**: Notifies peers to refresh `GET /api/scripts/{id}/meta` when review threads or character groups change.
+5. **Server Notifications**:
+   - `meta_sync`: metadata was saved (`sender` is the `client_id` of the `PUT`); refresh `GET /api/scripts/{id}/meta`.
+   - `deleted`: the script was deleted; do not reconnect.
+   - `ack`: your edit changed nothing.
 
-*(Note: Clients authenticated with `viewer` role receive `{"type":"error","message":"Forbidden: viewer role has read-only access"}` if they send `crdt_ops`, `content_sync`, or `meta_sync`.)*
+*(Note: Clients authenticated with `viewer` role receive `{"type":"error","message":"Forbidden: viewer role has read-only access"}` if they send `crdt_ops` or `content_sync`. Message types not listed as client messages above are ignored and never relayed.)*
 
 ---
 

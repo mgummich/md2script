@@ -25,7 +25,11 @@ You can expect an acknowledgment within **72 hours** and a remediation plan or p
 - **Role-Based Access Control (RBAC)**:
   - `admin` — Full read/write access plus `/api/auth/users` user management.
   - `editor` — Create, edit, snapshot, share, and co-edit scripts over HTTP and WebSockets.
-  - `viewer` — Read-only access; mutating HTTP methods and mutating WebSocket frames (`crdt_ops`, `content_sync`, `meta_sync`) are rejected.
+  - `viewer` — Read-only access; mutating HTTP methods and mutating WebSocket frames (`crdt_ops`, `content_sync`) are rejected. Unknown frames are never relayed to other writers.
+- **Fail-Closed Accounts**: If the user database cannot be read, the API answers `503`. The last `admin` cannot be deleted or demoted.
+- **Guess Limits**: Sign-ins, access tokens, and share passcodes (page and API) are blocked for a minute after eight failures. Forwarded-address headers are not trusted.
+- **Cross-Site Protection**: WebSocket upgrades whose `Origin` differs from `Host` are refused. Uploaded assets are served with `nosniff` and a sandboxing Content-Security-Policy, so an SVG cannot run scripts.
+- **Import Limits**: Zip-based imports and embedded PNGs are read with a fixed decompressed-size budget.
 - **Workspace Asset Sandbox**: Embedded Markdown/Fountain PDF image paths (`![alt](path)`) are canonicalized and restricted strictly to the configured `--scripts-dir` root, blocking `..` traversal, arbitrary host paths, and out-of-root symlinks.
 - **HTML & URL Output Encoding**: User-supplied share labels, tokens, and passcodes are HTML-escaped and RFC 3986 percent-encoded before rendering.
 

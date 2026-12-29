@@ -12,6 +12,10 @@ make check
 # Run a single Rust unit or integration test by name
 cargo test wal_sqlite_migration_concurrency_and_crdt_crash_recovery_end_to_end
 
+# Test the browser's live sync, and the editor in a real Chrome
+make test-web
+make test-browser
+
 # Rebuild embedded offline WASM engine (required when shared core modules change)
 make wasm
 
@@ -39,9 +43,11 @@ See [docs/explanation/architecture.md](docs/explanation/architecture.md) and [do
   - `src/collab/` (`crdt.rs`, `wasm_api.rs`): Character-level RGA CRDT sequence (`O(N+M)` causal-chain splice) and `extern "C"` WASM FFI exports.
 - **Native Server & Interop (`#[cfg(not(target_arch = "wasm32"))]`)**:
   - `src/interop/` (`formats.rs`, `melter.rs` [`pub(crate)`]): EPUB 3, DOCX, FDX, HTML, RTF, 10-CPI TXT, TextBundle, and internal `/ToUnicode` CMap PDF Melter.
-  - `src/studio/` (`server.rs`, `workspace.rs`, `store.rs` [`pub(crate)` `db_*` SQL helpers], `cli.rs`): Axum routes, RBAC middleware, CRDT WebSocket rooms, Git snapshots, and WAL SQLite repository.
+  - `src/studio/` (`server.rs`, `room.rs` [live room state and merge rules, no I/O], `workspace.rs`, `store.rs` [`pub(crate)` `db_*` SQL helpers], `cli.rs`): Axum routes, RBAC middleware, CRDT WebSocket rooms, Git snapshots, and WAL SQLite repository.
   - `src/web/`: Embedded SPA modules (`app.js`, `modals.js`, `corkboard.js`, `timeline.js`, `analytics.js`, `overview.js`, `crdt_client.js`, `wasm_client.js`, `sw.js`, `engine.wasm`).
 - `tests/integration.rs`: Black-box end-to-end HTTP, PDF, Unicode subsetting, CRDT WAL crash-recovery, and security regression tests.
+- `tests/regressions.rs`: One black-box test per fixed bug (data loss, auth, uptime). `tests/common/`: shared HTTP/WebSocket helpers.
+- `tests/web/`: `room_sync.test.mjs` (Node unit tests for `RoomSync`) and `browser_smoke.mjs` (real Chrome, no dependencies).
 - `examples/`: Runnable library usage examples (`compile_screenplay.rs`) and sample Fountain manuscript (`the-glass-horizon.fountain`).
 
 ## Operational Rules
@@ -49,6 +55,7 @@ See [docs/explanation/architecture.md](docs/explanation/architecture.md) and [do
 ### ALWAYS
 - Run `make wasm` whenever modifying `src/parser/`, `src/rendering/`, `src/craft/`, or `src/collab/` so `src/web/engine.wasm` stays synchronized with the embedded binary.
 - Execute SQLite queries and Argon2id hashing inside `studio::store::with_db` (`spawn_blocking`) so Tokio async worker threads never stall.
+- Hold `AppState::persist_lock` (taken before `rooms`) while changing script text or metadata; functions ending in `_locked` expect the caller to hold it.
 - Escape untrusted user strings in HTML/XML (`escape_html_or_xml` in Rust, `escapeHtml` in JS) and validate CSS color strings (`sanitize_hex_color`).
 - Pass `make check` and `make docs-check` with zero Clippy warnings (`-D warnings`) before finishing.
 

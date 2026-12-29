@@ -3,6 +3,8 @@
 // using interned numeric site IDs, stack-safe array splicing, and zero-allocation UTF-16 keystroke diffs.
 
 const MAX_SITES = 65536;
+/** Larger edits are sent as whole text instead of one operation per character. */
+const BULK_EDIT_CHARS = 4096;
 
 function makeUid(clock, siteIdx) {
   return clock * MAX_SITES + siteIdx;
@@ -54,8 +56,6 @@ export class CrdtClientDoc {
     this.genesisMaxClock = 0;
     this.indexDirty = false;
     this.pending = [];
-    this.offlineQueue = [];
-    this.pendingFullSync = null;
     this.lastIdx = 0;
     this._cachedText = "";
     this._cursorUtf16 = 0;
@@ -579,12 +579,178 @@ export class CrdtClientDoc {
 
     return ops;
   }
+}
 
-  queueOfflineOps(ops) {
-    if (ops?.length) spliceInsertNodes(this.offlineQueue, this.offlineQueue.length, ops);
+/**
+ * Keeps one script's text in step with its live room, across reconnects.
+ *
+ * Character ids only mean something within one `epoch`: a bulk paste rebuilds the document and
+ * starts a new one. The server answers each edit we send with exactly one message whose `ack` is
+ * our connection id, so `inFlight === 0` means both sides agree on the text.
+ */
+export class RoomSync {
+  /**
+   * @param {object} options
+   * @param {string} options.clientId unique per tab
+   * @param {(scriptId: string) => WebSocket} options.connect
+   * @param {(text: string) => void} options.onText the shared text changed under the editor
+   * @param {(message: object) => void} options.onEvent every server message, after it was applied
+   */
+  constructor({ clientId, connect, onText, onEvent, reconnectMs = 1000 }) {
+    Object.assign(this, { clientId, connect, onText, onEvent, reconnectMs });
+    this.doc = new CrdtClientDoc();
+    this.text = "";
+    /** Last text both sides agreed on. Edits by others are merged relative to it. */
+    this.base = "";
+    this.socket = null;
+    this.epochCount = 0;
+    this._resetConnection();
   }
 
-  drainOfflineOps() {
-    return this.offlineQueue.splice(0, this.offlineQueue.length);
+  _resetConnection() {
+    this.connection = null;
+    this.epoch = null;
+    this.canWrite = true;
+    this.inFlight = 0;
+    this.deferred = [];
+  }
+
+  /** Joined to the room, so edits reach the server as they are typed. */
+  get live() {
+    return this.connection !== null;
+  }
+
+  open(scriptId, text) {
+    this.close();
+    this.scriptId = scriptId;
+    this.text = text;
+    this.base = text;
+    this.failedAttempts = 0;
+    this._connect();
+  }
+
+  close() {
+    clearTimeout(this.retryTimer);
+    const socket = this.socket;
+    this.socket = null; // Events of a socket that is not `this.socket` are ignored.
+    this._resetConnection();
+    socket?.close();
+  }
+
+  _connect() {
+    const socket = this.connect(this.scriptId);
+    this.socket = socket;
+    socket.onmessage = (event) => {
+      if (this.socket === socket) this._receive(JSON.parse(event.data));
+    };
+    socket.onclose = () => {
+      if (this.socket !== socket) return;
+      this.socket = null;
+      this._resetConnection();
+      const delay = Math.min(this.reconnectMs * 2 ** this.failedAttempts, 15000);
+      this.failedAttempts += 1;
+      this.retryTimer = setTimeout(() => this._connect(), delay);
+      this.onEvent({ type: "offline" });
+    };
+  }
+
+  send(message) {
+    if (this.live && this.socket.readyState === 1) {
+      this.socket.send(JSON.stringify({ sender: this.clientId, ...message }));
+    }
+  }
+
+  /** The user changed the text. While offline it is only remembered; joining merges it. */
+  edit(text) {
+    const before = this.text;
+    this.text = text;
+    if (!this.live || !this.canWrite || text === before) return;
+    if (this.doc.estimateDeltaSize(text) > BULK_EDIT_CHARS) {
+      this._sendContent(before, text);
+      return;
+    }
+    const ops = this.doc.localEditToText(this.clientId, text);
+    this.inFlight += 1;
+    this.send({ type: "crdt_ops", epoch: this.epoch, ops });
+  }
+
+  /** An HTTP save made while offline stored `stored`, which merges `sent` with other edits. */
+  saved(sent, stored) {
+    if (this.live) return; // The room announces merges itself.
+    this.base = sent;
+    if (this.text === sent) {
+      this.base = stored;
+      this._setText(stored);
+    }
+  }
+
+  _sendContent(base, content) {
+    this.epochCount += 1;
+    this.epoch = `${this.clientId}-${this.epochCount}`;
+    this.doc.fromInitialText(content);
+    this.inFlight += 1;
+    this.send({ type: "content_sync", epoch: this.epoch, base_content: base, content });
+  }
+
+  _setText(text) {
+    if (text === this.text) return;
+    this.text = text;
+    this.onText(text);
+  }
+
+  _receive(message) {
+    if (message.type === "joined") {
+      this._join(message);
+    } else if (message.type === "deleted") {
+      this.close();
+    } else if (message.type === "error") {
+      this.canWrite = false;
+    } else if (["ack", "crdt_ops", "content_sync"].includes(message.type)) {
+      this._receiveEdit(message);
+    }
+    this.onEvent(message);
+  }
+
+  _join(message) {
+    this._resetConnection();
+    this.failedAttempts = 0;
+    this.connection = message.connection;
+    this.canWrite = message.can_write;
+    this.epoch = message.epoch;
+    this.doc.loadSnapshot(message.crdt_state);
+    const roomText = this.doc.text();
+    if (this.canWrite && this.text !== this.base && this.text !== roomText) {
+      this._sendContent(this.base, this.text);
+    } else {
+      this.base = roomText;
+      this._setText(roomText);
+    }
+  }
+
+  _receiveEdit(message) {
+    const own = message.ack === this.connection;
+    if (own) this.inFlight -= 1;
+    const replacesText = message.type === "content_sync" && (!own || message.merged);
+
+    // Adopting a replacement now would drop what we typed since. The server is rebasing that
+    // typing onto the replacement, so wait for it and then apply everything in order.
+    if (this.deferred.length || (replacesText && this.inFlight > 0)) {
+      this.deferred.push(message);
+      if (this.inFlight > 0) return;
+      this.deferred.splice(0).forEach((m) => this._apply(m));
+    } else if (!own || message.rebased || message.merged) {
+      this._apply(message);
+    }
+    if (this.inFlight === 0) this.base = this.doc.text();
+    this._setText(this.doc.text());
+  }
+
+  _apply(message) {
+    if (message.type === "content_sync") {
+      this.doc.fromInitialText(message.content);
+      this.epoch = message.epoch;
+    } else if (message.type === "crdt_ops" && message.epoch === this.epoch) {
+      this.doc.applyOps(message.ops);
+    }
   }
 }

@@ -1,6 +1,9 @@
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
+use common::{ws_connect, ws_recv_text, ws_send_text};
 use md2script::fountain::parse_fountain;
 use md2script::interop::{export_fdx, import_fdx};
 use md2script::server::{AppState, ParseResponse, build_router, ensure_scripts_dir};
@@ -2555,84 +2558,6 @@ fn property_fuzz_parser_pdf_melter_truetype_and_n_peer_crdt_convergence() {
 
 #[tokio::test]
 async fn large_5000_line_paste_parse_and_ws_bulk_sync_converges_and_recovers() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn ws_connect(
-        addr: std::net::SocketAddr,
-        path: &str,
-    ) -> std::io::Result<tokio::net::TcpStream> {
-        let mut stream = tokio::net::TcpStream::connect(addr).await?;
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            path, addr
-        );
-        stream.write_all(req.as_bytes()).await?;
-        let mut hdr = Vec::new();
-        let mut byte = [0u8; 1];
-        while !hdr.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).await?;
-            hdr.push(byte[0]);
-        }
-        assert!(
-            String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"),
-            "WS upgrade failed"
-        );
-        Ok(stream)
-    }
-
-    async fn ws_send_text(stream: &mut tokio::net::TcpStream, payload: &str) {
-        let bytes = payload.as_bytes();
-        let mut frame = Vec::with_capacity(14 + bytes.len());
-        frame.push(0x81); // FIN + Text
-        if bytes.len() < 126 {
-            frame.push(0x80 | (bytes.len() as u8));
-        } else if bytes.len() <= 65535 {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&[0, 0, 0, 0]); // 4-byte zero mask key (valid RFC 6455)
-        frame.extend_from_slice(bytes);
-        stream.write_all(&frame).await.unwrap();
-    }
-
-    async fn ws_recv_text(stream: &mut tokio::net::TcpStream) -> String {
-        loop {
-            let mut h2 = [0u8; 2];
-            stream.read_exact(&mut h2).await.unwrap();
-            let opcode = h2[0] & 0x0f;
-            let masked = (h2[1] & 0x80) != 0;
-            let len_code = (h2[1] & 0x7f) as usize;
-            let len = if len_code == 126 {
-                let mut b = [0u8; 2];
-                stream.read_exact(&mut b).await.unwrap();
-                u16::from_be_bytes(b) as usize
-            } else if len_code == 127 {
-                let mut b = [0u8; 8];
-                stream.read_exact(&mut b).await.unwrap();
-                u64::from_be_bytes(b) as usize
-            } else {
-                len_code
-            };
-            let mut mask = [0u8; 4];
-            if masked {
-                stream.read_exact(&mut mask).await.unwrap();
-            }
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf).await.unwrap();
-            if masked {
-                for (i, b) in buf.iter_mut().enumerate() {
-                    *b ^= mask[i & 3];
-                }
-            }
-            if opcode == 0x1 {
-                return String::from_utf8(buf).unwrap();
-            }
-        }
-    }
-
     let dir = std::env::temp_dir().join(format!("md2script_5000_lines_{}", uuid::Uuid::new_v4()));
     let _ = tokio::fs::remove_dir_all(&dir).await;
     ensure_scripts_dir(&dir).await.unwrap();

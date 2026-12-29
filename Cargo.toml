@@ -2,6 +2,7 @@
 name = "md2script"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Self-hosted Fountain 1.1 & Markdown screenwriting studio, CMap PDF melter, analytics engine, and ISO PDF 1.4 / EPUB 3 / DOCX publisher"
 license = "MIT"
 readme = "README.md"

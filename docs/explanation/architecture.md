@@ -34,6 +34,7 @@ flowchart TD
     subgraph ServerOnly["Native Server & CLI (#[cfg(not(target_arch = 'wasm32'))])"]
         M["main.rs (Clap CLI)"]
         SV["server.rs (Axum HTTP / WS / SSE + RBAC)"]
+        RM["room.rs (Live Room State · Epochs)"]
         WS["workspace.rs (Argon2id · Git Snapshots · 3-Way Merge)"]
         ST["store.rs (WAL SQLite Repository & CRDT Op Journal)"]
         IO["interop.rs + melter.rs (EPUB 3 · DOCX · FDX · CMap PDF Melter)"]
@@ -42,7 +43,7 @@ flowchart TD
         M --> IO
         SV --> WS --> ST
         SV --> IO
-        SV --> C
+        SV --> RM --> C
     end
 ```
 
@@ -70,6 +71,11 @@ Both Rust and the browser JS client implement an identical pre-order causal-tree
 
 - Every character carries a globally totally ordered Lamport `OpId { clock: u64, site: String }` and tree `depth: u32`.
 - Concurrent insertions after the same parent `OpId` sort deterministically by descending `OpId` while keeping each sibling's causal subtree contiguous — guaranteeing strong eventual convergence even when peers edit the **exact same word concurrently** or deliver operations **out of order** after offline airplane-mode editing.
+
+### Epochs, Acknowledgements & Saving (`src/studio/room.rs` & `RoomSync`)
+- **Epochs**: A bulk paste rebuilds the document with new character ids, which starts a new epoch. Each edit names its epoch. The room keeps the last few old documents and rebases late edits from them onto the current text; clients further behind rejoin and merge by text.
+- **Acknowledgements**: Each edit is answered with one message naming the sender's connection. Once nothing is outstanding, the browser remembers the text as the common base for a 3-way merge after a disconnect.
+- **One order for everything**: `persist_lock` is held from changing a script until the change is journaled, written, and broadcast. While a room is live, its text is the truth: saves write the room's text, and a file changed by another program is merged into the room.
 
 ### Append-Only SQLite Journaling & 3-Way Crash Reconciliation (`src/store.rs`)
 

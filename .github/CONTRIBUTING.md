@@ -15,7 +15,7 @@ make dev
 ## Additional Targets & Prerequisites
 
 - **Rust** (`1.88+` stable, Edition 2024) with `rustfmt`, `clippy`, and `wasm32-unknown-unknown` (`make setup`).
-- **Node.js** (`18+`, optional — used by `make lint` to syntax-check `src/web/*.js`).
+- **Node.js** (`22+` — syntax-checks and tests `src/web/*.js`; no npm packages needed).
 - **Python 3** + `pip install -r docs/requirements.txt` (optional — `make docs-serve`).
 
 ## Common Make Targets
@@ -27,6 +27,8 @@ make dev
 | `make fmt` | Auto-format all Rust crates and examples |
 | `make lint` | Check `rustfmt`, zero-warning Clippy (`-D warnings`), and JS syntax |
 | `make test` | Run unit tests, integration tests, and doctests |
+| `make test-web` | Run the Node tests for the browser's live sync (part of `make test`) |
+| `make test-browser` | Drive the editor in a real Chrome (set `CHROME=` if it is not found) |
 | `make check` | Full local CI gate (`lint` + `test`) |
 | `make wasm` | Rebuild offline WASM engine into `src/web/engine.wasm` |
 | `make build` | Build locked release binary (`target/release/md2script`) |

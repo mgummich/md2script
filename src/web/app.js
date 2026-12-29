@@ -2,7 +2,7 @@ import { renderCorkboard, formatEighthsJs, resolveTagColor, walkOutline } from "
 import { renderTimeline, syncTimelineActiveLine } from "./timeline.js";
 import { renderAnalyticsDashboard } from "./analytics.js";
 import { renderOverviewGrid } from "./overview.js";
-import { CrdtClientDoc } from "./crdt_client.js";
+import { RoomSync } from "./crdt_client.js";
 import { preloadWasmEngine, wasmParseOffline, wasmRenderPdfOffline } from "./wasm_client.js";
 import {
   escapeHtml,
@@ -52,8 +52,13 @@ const FOUNTAIN_GUIDE_ITEMS = [
   },
 ];
 
+/** The server only accepts hex colors. */
+const PEER_COLORS = ["#ff6b6b", "#ffa94d", "#ffd43b", "#69db7c", "#38d9a9", "#4dabf7", "#9775fa", "#f783ac"];
+
 const state = {
   currentId: "the-glass-horizon",
+  /** The editor text has no file yet, so the first save creates one. */
+  isNew: true,
   dirty: false,
   layoutView: "studio",
   showTimeline: false,
@@ -70,6 +75,9 @@ const state = {
     custom_pages: [],
     custom_themes: [],
   },
+  /** Metadata as last seen on the server; edits are merged relative to it. */
+  metaBase: null,
+  metaDirty: false,
   compareSnapshotId: null,
   sidesFilter: {
     highlight_character: null,
@@ -122,14 +130,12 @@ const state = {
   sprintDurationMin: 0,
   sprintStartWords: 0,
   // WebSocket Co-Editing (Character-Level RGA CRDT + 3-Way Merge + Remote Cursors)
-  ws: null,
-  wsRevision: 1,
-  crdt: new CrdtClientDoc(),
+  room: null,
+  openRequest: 0,
   clientId: Math.random().toString(36).slice(2, 10),
-  peerColor: `hsl(${Math.floor(Math.random() * 320 + 20)} 82% 62%)`,
+  peerColor: PEER_COLORS[Math.floor(Math.random() * PEER_COLORS.length)],
   peerCursors: [],
   cursorBroadcastTimer: null,
-  suppressWsBroadcast: false,
   // Virtualized 60-FPS Page Preview Window
   virtualPreview: {
     laid: null,
@@ -227,14 +233,50 @@ async function apiFetch(url, opts = {}) {
       setAuthSession(authData);
       showToast(`Signed in as ${authData.username} (${authData.role})`);
       await loadTemplatesAndLibrary();
-      if (state.savedScripts.length > 0) {
-        await openSavedScript(state.savedScripts[0].id);
-      }
+      connectFileWatcherSse();
+      const current = state.savedScripts.find((s) => s.id === state.currentId);
+      const next = current || state.savedScripts[0];
+      if (next) await openSavedScript(next.id);
     });
   }
   return res;
 }
 setApiFetch(apiFetch);
+
+/** Run calls one after another, so that a later save never overtakes an earlier one. */
+function serialized(task) {
+  let last = Promise.resolve();
+  return (...args) => {
+    const run = last.then(() => task(...args));
+    last = run.catch((e) => console.error(e));
+    return last;
+  };
+}
+
+/** Asset URL -> promise of a local blob URL. Asset names are unique, so entries never go stale. */
+const assetBlobUrls = new Map();
+
+/** `<img>` cannot send the login token, so uploaded images are fetched with it instead. */
+async function setImageSource(img, src) {
+  if (!state.authToken || !src.startsWith("/api/assets/")) {
+    img.src = src;
+    return;
+  }
+  if (!assetBlobUrls.has(src)) {
+    assetBlobUrls.set(
+      src,
+      apiFetch(src).then(async (res) => {
+        if (!res.ok) throw new Error(`${src}: ${res.status}`);
+        return URL.createObjectURL(await res.blob());
+      })
+    );
+  }
+  try {
+    img.src = await assetBlobUrls.get(src);
+  } catch (_) {
+    assetBlobUrls.delete(src);
+  }
+}
 
 function getLayoutOptions() {
   const wm = document.getElementById("opt-watermark").value.trim();
@@ -280,7 +322,6 @@ const STD_CHAR_RE = /^[A-Z0-9 '.\-]+(\s*\(.*\))?(\s*\^)?$/;
 const HAS_UPPER_RE = /[A-Z]/;
 const PAREN_LINE_RE = /^\s*\(.*\)\s*$/;
 const INLINE_EMPH_RE = /(\*{1,3}[^*\n]+\*{1,3}|_[^_\n]+_)/g;
-const BULK_CRDT_SYNC_THRESHOLD = 4096;
 
 function classifyFountainLines(lines) {
   const roles = new Array(lines.length);
@@ -999,7 +1040,7 @@ function buildPageSheetDom(page, scale, wmText) {
   for (const img of page.images || []) {
     const im = document.createElement("img");
     im.className = "script-img";
-    im.src = img.src;
+    setImageSource(im, img.src);
     im.alt = img.alt || "";
     im.style.left = `${img.x_pt}px`;
     im.style.top = `${img.y_pt}px`;
@@ -1461,12 +1502,13 @@ function renderLookbookPreview() {
     .replace(/^### (.*)$/gm, "<h3>$1</h3>")
     .replace(/^## (.*)$/gm, "<h2>$1</h2>")
     .replace(/^# (.*)$/gm, "<h1>$1</h1>")
-    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" src="$2" />')
+    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" data-src="$2" />')
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
     .replace(/\n\n+/g, "</p><p>")
     .replace(/\n/g, "<br/>");
   els.lookbookRendered.innerHTML = `<p>${html}</p>`;
+  els.lookbookRendered.querySelectorAll("img[data-src]").forEach((img) => setImageSource(img, img.dataset.src));
 }
 
 /* THE SHELF (Scratchpad, Cut Lines & Todos) */
@@ -1564,7 +1606,6 @@ function renderReviewsPanel() {
         state.meta.review_threads.splice(Number(del.dataset.revDel), 1);
         renderReviewsPanel();
         scheduleSaveMeta();
-        broadcastWs({ type: "meta_sync", sender: state.clientId });
         return;
       }
       jumpToLineAndPreview(Number(card.dataset.revJump));
@@ -1572,18 +1613,70 @@ function renderReviewsPanel() {
   });
 }
 
-function scheduleSaveMeta() {
+/** Time alone is not unique: two writers can add a record in the same millisecond. */
+function newRecordId() {
+  return `${Date.now().toString(36)}-${state.clientId}`;
+}
+
+function scheduleSaveMeta(delayMs = 350) {
+  state.metaDirty = true;
   clearTimeout(state.metaSaveTimer);
-  state.metaSaveTimer = setTimeout(async () => {
-    state.meta.project = els.projectInput.value.trim() || "Default Project";
-    state.meta.lookbook_md = els.lookbookTextarea.value;
-    await apiFetch(`/api/scripts/${encodeURIComponent(state.currentId)}/meta`, {
+  state.metaSaveTimer = setTimeout(saveMeta, delayMs);
+}
+
+/** Show metadata from the server. Only call this while `metaDirty` is false. */
+function adoptMeta(meta) {
+  state.meta = meta;
+  state.metaBase = structuredClone(meta);
+  els.projectInput.value = meta.project || "Default Project";
+  if (els.lookbookTextarea.value !== meta.lookbook_md) {
+    els.lookbookTextarea.value = meta.lookbook_md || "";
+    renderLookbookPreview();
+  }
+  renderShelf();
+  renderReviewsPanel();
+}
+
+const saveMeta = serialized(async () => {
+  clearTimeout(state.metaSaveTimer);
+  // A script without a file sends its metadata when it is created.
+  if (!state.metaDirty || state.isNew) return;
+  const id = state.currentId;
+  state.meta.project = els.projectInput.value.trim() || "Default Project";
+  state.meta.lookbook_md = els.lookbookTextarea.value;
+  const sent = structuredClone(state.meta);
+  state.metaDirty = false;
+  let res;
+  try {
+    res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}/meta`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(state.meta),
+      body: JSON.stringify({ ...sent, base: state.metaBase, client_id: state.clientId }),
     });
-  }, 350);
-}
+  } catch (_) {
+    if (id === state.currentId) scheduleSaveMeta(5000);
+    return;
+  }
+  if (!res.ok) {
+    showToast(res.status === 403 ? "Viewer role is read-only" : "Could not save notes and settings");
+    return;
+  }
+  const merged = await res.json();
+  if (id !== state.currentId) return;
+  // If something changed while saving, those changes are relative to what we sent.
+  if (state.metaDirty) state.metaBase = sent;
+  else adoptMeta(merged);
+});
+
+/** Another writer saved metadata. Our own unsaved changes are merged when we save them. */
+const refreshMeta = serialized(async () => {
+  const id = state.currentId;
+  if (state.metaDirty) return;
+  const res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}/meta`);
+  if (!res.ok) return;
+  const meta = await res.json();
+  if (id === state.currentId && !state.metaDirty) adoptMeta(meta);
+});
 
 /* CAST QUICKBAR, JUMP, TYPEWRITER SCROLLING */
 function renderCastQuickbar(characters) {
@@ -1714,9 +1807,8 @@ function updateCursorStatus(arg) {
   }
   clearTimeout(state.cursorBroadcastTimer);
   state.cursorBroadcastTimer = setTimeout(() => {
-    broadcastWs({
+    state.room.send({
       type: "cursor_move",
-      sender: state.clientId,
       username: state.authUser || `Writer-${state.clientId.slice(0, 3)}`,
       color: state.peerColor,
       line: ln,
@@ -1758,7 +1850,7 @@ function performUndo() {
   const snap = state.undoStack.pop();
   els.editor.value = snap.content;
   els.editor.setSelectionRange(snap.selStart, snap.selEnd);
-  onEditorMutated(true);
+  onEditorMutated();
 }
 
 function performRedo() {
@@ -1771,7 +1863,7 @@ function performRedo() {
   const snap = state.redoStack.pop();
   els.editor.value = snap.content;
   els.editor.setSelectionRange(snap.selStart, snap.selEnd);
-  onEditorMutated(true);
+  onEditorMutated();
 }
 
 function flushCrashDraftNow() {
@@ -1819,7 +1911,7 @@ function checkCrashRecoveryDraft(scriptId, diskContent) {
       </div>`;
     els.recoveryBar.querySelector("#btn-recover-restore").addEventListener("click", () => {
       els.recoveryBar.classList.add("hidden");
-      updateEditorContent(draft.content, true, true);
+      updateEditorContent(draft.content);
       showToast("Restored local recovery draft");
     });
     els.recoveryBar.querySelector("#btn-recover-discard").addEventListener("click", () => {
@@ -1954,64 +2046,44 @@ function openFindBar(focusReplace = false) {
   (focusReplace ? els.replaceInput : els.findInput).select();
 }
 
-function emitCrdtDeltaForCurrentText() {
-  const val = els.editor.value;
-  // Bulk pastes or multi-thousand-character replacements sync in O(N) via `content_sync`
-  // instead of flooding the WebSocket and main thread with hundreds of thousands of per-char ops.
-  if (state.crdt.estimateDeltaSize(val) > BULK_CRDT_SYNC_THRESHOLD) {
-    state.crdt.fromInitialText(val);
-    state.crdt.drainOfflineOps();
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.crdt.pendingFullSync = null;
-      state.ws.send(
-        JSON.stringify({
-          type: "content_sync",
-          sender: state.clientId,
-          base_revision: state.wsRevision,
-          content: val,
-        })
-      );
-    } else {
-      state.crdt.pendingFullSync = val;
-    }
-    return;
-  }
-
-  const ops = state.crdt.localEditToText(state.clientId, val);
-  if (!ops.length) return;
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(
-      JSON.stringify({
-        type: "crdt_ops",
-        sender: state.clientId,
-        ops,
-      })
-    );
-  } else {
-    state.crdt.queueOfflineOps(ops);
-  }
-}
-
-function onEditorMutated(broadcast = true) {
+function onEditorMutated() {
   setDirty(true);
   stashCrashDraftAndScheduleAutosave();
   updateCursorStatus({ skipHighlight: true });
   renderSyntaxHighlight(els.editor.value, state.activeLine);
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse();
-  if (broadcast && !state.suppressWsBroadcast) {
-    emitCrdtDeltaForCurrentText();
-  }
+  state.room.edit(els.editor.value);
 }
 
-function updateEditorContent(newText, markDirty = true, broadcast = true) {
+/** Show text that came from the shared room or the server, keeping the caret where it was. */
+function showRemoteText(next) {
+  const prev = els.editor.value;
+  if (next === prev) return;
+  const shortest = Math.min(prev.length, next.length);
+  let start = 0;
+  while (start < shortest && prev[start] === next[start]) start++;
+  let end = 0;
+  while (end < shortest - start && prev[prev.length - 1 - end] === next[next.length - 1 - end]) end++;
+  const move = (pos) => {
+    if (pos <= start) return pos;
+    if (pos >= prev.length - end) return pos + next.length - prev.length;
+    return Math.min(pos, next.length - end);
+  };
+  const { selectionStart, selectionEnd, scrollTop } = els.editor;
+  els.editor.value = next;
+  els.editor.setSelectionRange(move(selectionStart), move(selectionEnd));
+  els.editor.scrollTop = scrollTop;
+  updateCursorStatus({ skipHighlight: true });
+  renderSyntaxHighlight(next, state.activeLine);
+  scheduleParse();
+}
+
+function updateEditorContent(newText, markDirty = true) {
   if (markDirty && els.editor.value && els.editor.value !== newText) {
     pushUndoSnapshot();
   }
   els.editor.value = newText;
-  if (!markDirty && !broadcast) {
-    state.crdt.fromInitialText(newText);
-  }
   if (markDirty) {
     setDirty(true);
     stashCrashDraftAndScheduleAutosave();
@@ -2020,9 +2092,7 @@ function updateEditorContent(newText, markDirty = true, broadcast = true) {
   renderSyntaxHighlight(newText, state.activeLine);
   if (!els.findBar.classList.contains("hidden")) recomputeFindMatches(false);
   scheduleParse(true);
-  if (broadcast && markDirty && !state.suppressWsBroadcast) {
-    emitCrdtDeltaForCurrentText();
-  }
+  if (markDirty) state.room.edit(newText);
 }
 
 function insertAtCursor(before, after = "", placeholder = "") {
@@ -2105,12 +2175,19 @@ function renderSavedScriptsList() {
       const del = e.target.closest("[data-del]");
       if (del) {
         e.stopPropagation();
-        await apiFetch(`/api/scripts/${encodeURIComponent(del.dataset.del)}`, { method: "DELETE" });
+        const id = del.dataset.del;
+        if (!confirm(`Delete "${id}"? This cannot be undone.`)) return;
+        const res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (!res.ok) {
+          showToast(res.status === 403 ? "Viewer role is read-only" : "Could not delete script");
+          return;
+        }
+        if (id === state.currentId) detachDeletedScript();
         await loadTemplatesAndLibrary();
         showToast("Deleted script");
         return;
       }
-      await openSavedScript(card.dataset.id);
+      if (state.isNew || card.dataset.id !== state.currentId) await openSavedScript(card.dataset.id);
     });
   });
 }
@@ -2131,13 +2208,7 @@ function renderTemplatesList() {
   els.templatesList.querySelectorAll("[data-tpl]").forEach((card) => {
     card.addEventListener("click", () => {
       const tpl = state.templates.find((t) => t.id === card.dataset.tpl);
-      if (!tpl) return;
-      state.currentId = tpl.id;
-      els.slugInput.value = tpl.id;
-      state.compareSnapshotId = null;
-      connectWsRoom(tpl.id);
-      updateEditorContent(tpl.content, true);
-      showToast(`Loaded ${tpl.name}`);
+      if (tpl) createScript(tpl.id, tpl.content);
     });
   });
 }
@@ -2158,60 +2229,146 @@ function renderFountainGuide() {
   );
 }
 
-async function openSavedScript(id) {
-  const res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}`);
-  if (!res.ok) return showToast("Could not open script");
-  const detail = await res.json();
+/** Point the editor at a script file. The caller puts the text into the editor. */
+function attachScript(detail) {
   state.currentId = detail.id;
+  state.isNew = false;
   state.compareSnapshotId = null;
-  state.undoStack = [];
-  state.redoStack = [];
-  state.meta = detail.meta || state.meta;
   els.slugInput.value = detail.id;
-  els.projectInput.value = state.meta.project || "Default Project";
-  els.lookbookTextarea.value = state.meta.lookbook_md || "";
-  renderShelf();
-  renderLookbookPreview();
-  connectWsRoom(detail.id);
-  updateEditorContent(detail.content, false, false);
-  setDirty(false);
-  checkCrashRecoveryDraft(detail.id, detail.content);
-  renderSavedScriptsList();
+  els.editor.readOnly = false;
+  state.peerCursors = [];
+  state.room.open(detail.id, detail.content);
 }
 
-async function saveCurrentScript(opts = {}) {
-  const slug = els.slugInput.value.trim() || "untitled-script";
-  const project = els.projectInput.value.trim() || "Default Project";
+/** The open script's file is gone. Keep the text; saving it makes a new file. */
+function detachDeletedScript() {
+  clearTimeout(state.autosaveTimer);
+  clearTimeout(state.metaSaveTimer);
+  state.room.close();
+  state.isNew = true;
+  setDirty(true);
+  els.collabPill.textContent = "○";
+  els.collabPill.title = "This script was deleted";
+}
+
+/** Save what is still pending for the open script before another one replaces it. */
+async function leaveCurrentScript() {
+  if (state.isNew) return flushCrashDraftNow();
+  if (state.dirty && state.authRole !== "viewer") await saveCurrentScript({ silent: true });
+  await saveMeta();
+  // Whatever could not be saved is offered again when the script is next opened.
+  flushCrashDraftNow();
+}
+
+/** Returns whether the script is now open. */
+async function openSavedScript(id) {
+  const request = ++state.openRequest;
+  await leaveCurrentScript();
+  const res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}`);
+  if (!res.ok) {
+    showToast("Could not open script");
+    return false;
+  }
+  const detail = await res.json();
+  await saveMeta(); // Notes may have changed while the script was loading.
+  if (request !== state.openRequest) return false; // Another script was opened meanwhile.
+  flushCrashDraftNow();
+  clearTimeout(state.autosaveTimer);
+  clearTimeout(state.metaSaveTimer);
+  state.metaDirty = false;
+  state.undoStack = [];
+  state.redoStack = [];
+  attachScript(detail);
+  updateEditorContent(detail.content, false);
+  setDirty(false);
+  adoptMeta(detail.meta);
+  checkCrashRecoveryDraft(detail.id, detail.content);
+  renderSavedScriptsList();
+  return true;
+}
+
+/** Ask the server for a new file. It picks a free name, so nothing is ever overwritten. */
+async function requestNewScript(name, content) {
   const res = await apiFetch("/api/scripts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: slug, content: els.editor.value, project }),
+    body: JSON.stringify({ id: name, content, create: true }),
   });
-  if (!res.ok) {
-    if (!opts.silent) showToast(res.status === 403 ? "Viewer role is read-only" : "Save failed");
+  if (res.ok) return res.json();
+  showToast(res.status === 403 ? "Viewer role is read-only" : "Could not create script");
+  return null;
+}
+
+/** Create a script and open it. Returns whether that worked. */
+async function createScript(name, content) {
+  const created = await requestNewScript(name, content);
+  if (!created || !(await openSavedScript(created.id))) return false;
+  await loadTemplatesAndLibrary();
+  showToast(`Created ${created.filename}`);
+  return true;
+}
+
+/** Give the text in the editor its own new file and keep working on that one. */
+async function saveAsNewScript(name) {
+  const created = await requestNewScript(name, els.editor.value);
+  if (!created) return;
+  try {
+    localStorage.removeItem(`md2script-draft:${state.currentId}`);
+  } catch (_) {}
+  attachScript(created);
+  state.room.edit(els.editor.value);
+  setDirty(els.editor.value !== created.content);
+  if (state.dirty) stashCrashDraftAndScheduleAutosave();
+  // The new file starts with empty metadata, so everything we have is a change.
+  state.metaBase = created.meta;
+  state.metaDirty = true;
+  await saveMeta();
+  await loadTemplatesAndLibrary();
+  showToast(`Saved ${created.filename}`);
+}
+
+const saveCurrentScript = serialized(async ({ silent = false } = {}) => {
+  const name = els.slugInput.value.trim();
+  if (state.isNew) return saveAsNewScript(name || "untitled-script");
+  // Autosave ignores a half-typed name; only an explicit save makes a copy under it.
+  if (!silent && name && name !== state.currentId) return saveAsNewScript(name);
+
+  const id = state.currentId;
+  const sent = els.editor.value;
+  let res = null;
+  try {
+    res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: sent, live: state.room.live, base_content: state.room.base }),
+    });
+  } catch (_) {}
+  if (!res?.ok) {
+    if (!silent) showToast(res?.status === 403 ? "Viewer role is read-only" : "Save failed");
+    // The server is unreachable or in trouble: keep trying while there is something to save.
+    if (!res || res.status >= 500) stashCrashDraftAndScheduleAutosave();
     return;
   }
   const saved = await res.json();
-  state.currentId = saved.id;
-  els.slugInput.value = saved.id;
-  state.meta.project = project;
-  state.meta.lookbook_md = els.lookbookTextarea.value;
-  await apiFetch(`/api/scripts/${encodeURIComponent(saved.id)}/meta`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(state.meta),
-  });
-  setDirty(false);
-  try {
-    localStorage.removeItem(`md2script-draft:${saved.id}`);
-  } catch (_) {}
-  if (opts.silent) {
-    els.saveStatus.textContent = "Autosaved";
+  if (id !== state.currentId) return;
+  state.room.saved(sent, saved.content);
+  setDirty(els.editor.value !== saved.content);
+  if (state.dirty) {
+    stashCrashDraftAndScheduleAutosave();
   } else {
+    clearTimeout(state.crashStashTimer);
+    try {
+      localStorage.removeItem(`md2script-draft:${id}`);
+    } catch (_) {}
+  }
+  if (silent) {
+    if (!state.dirty) els.saveStatus.textContent = "Autosaved";
+  } else {
+    await saveMeta();
     await loadTemplatesAndLibrary();
     showToast(`Saved ${saved.filename}`);
   }
-}
+});
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -2238,15 +2395,14 @@ async function importOrMeltFile(file) {
   }
   const out = await res.json();
   const stem = file.name.replace(/\.[^.]+$/, "") || "imported-script";
-  state.currentId = stem;
-  els.slugInput.value = stem;
+  if (!(await createScript(stem, out.fountain))) return;
   if (out.shelf_json) {
     try {
       state.meta.shelf = JSON.parse(out.shelf_json);
       renderShelf();
+      scheduleSaveMeta();
     } catch (_) {}
   }
-  updateEditorContent(out.fountain, true);
   showToast(`${out.detected_format}: imported ${file.name}`);
 }
 
@@ -2386,120 +2542,78 @@ async function finishSprint(completedFull = false) {
 }
 
 /* REAL-TIME WRITERS' ROOM WEBSOCKET (3-WAY MERGE + REMOTE CURSORS) & EXTERNAL FILE WATCHER SSE */
-function connectWsRoom(scriptId) {
-  try {
-    if (state.ws) state.ws.close();
-    state.peerCursors = [];
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const tokQ = state.authToken ? `?token=${encodeURIComponent(state.authToken)}` : "";
-    const ws = new WebSocket(`${proto}://${location.host}/api/ws/${encodeURIComponent(scriptId)}${tokQ}`);
-    state.ws = ws;
-    ws.onmessage = async (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "joined") {
-          const n = Math.max(1, msg.peers || 1);
-          state.wsRevision = msg.revision || 1;
-          state.peerCursors = (msg.cursors || []).filter((c) => c.client_id !== state.clientId);
-          if (msg.crdt_state) {
-            const pendingFull = state.crdt.pendingFullSync;
-            const queued = state.crdt.drainOfflineOps();
-            state.crdt.loadSnapshot(msg.crdt_state);
-            if (pendingFull !== null) {
-              state.crdt.pendingFullSync = null;
-              state.crdt.fromInitialText(pendingFull);
-              ws.send(
-                JSON.stringify({
-                  type: "content_sync",
-                  sender: state.clientId,
-                  base_revision: state.wsRevision,
-                  content: pendingFull,
-                })
-              );
-            } else if (queued.length) {
-              state.crdt.applyOps(queued);
-              ws.send(JSON.stringify({ type: "crdt_ops", sender: state.clientId, ops: queued }));
-              state.suppressWsBroadcast = true;
-              els.editor.value = state.crdt.text();
-              state.suppressWsBroadcast = false;
-              scheduleParse();
-            }
-          }
-          els.collabPill.textContent = `● ${n}`;
-          els.collabPill.title = `${n} writer(s) connected to ${scriptId} (CRDT live)`;
-          renderSyntaxHighlight(els.editor.value, state.activeLine);
-        } else if (msg.type === "peers") {
-          const n = Math.max(1, msg.peers || 1);
-          els.collabPill.textContent = `● ${n}`;
-          els.collabPill.title = `${n} writer(s) connected to ${scriptId} (CRDT live)`;
-        } else if (msg.type === "cursors") {
-          state.peerCursors = (msg.cursors || []).filter((c) => c.client_id !== state.clientId);
-          renderSyntaxHighlight(els.editor.value, state.activeLine);
-        } else if (msg.type === "crdt_ops") {
-          if (msg.revision) state.wsRevision = msg.revision;
-          if (msg.sender !== state.clientId && msg.ops?.length) {
-            const prevText = els.editor.value;
-            const prevPos = els.editor.selectionStart || 0;
-            state.crdt.applyOps(msg.ops);
-            const nextText = state.crdt.text();
-            if (nextText !== prevText) {
-              // Preserve local caret when remote character ops happen above cursor
-              let pre = 0;
-              while (pre < prevText.length && pre < nextText.length && prevText[pre] === nextText[pre]) pre++;
-              const delta = nextText.length - prevText.length;
-              const nextPos = pre < prevPos ? Math.max(pre, Math.min(nextText.length, prevPos + delta)) : Math.min(nextText.length, prevPos);
-              state.suppressWsBroadcast = true;
-              els.editor.value = nextText;
-              els.editor.setSelectionRange(nextPos, nextPos);
-              updateCursorStatus();
-              renderSyntaxHighlight(nextText, state.activeLine);
-              scheduleParse();
-              state.suppressWsBroadcast = false;
-            }
-          }
-        } else if (msg.type === "content_sync") {
-          if (msg.revision) state.wsRevision = msg.revision;
-          if (msg.sender !== state.clientId || msg.merged) {
-            const pos = els.editor.selectionStart;
-            state.suppressWsBroadcast = true;
-            state.crdt.fromInitialText(msg.content);
-            els.editor.value = msg.content;
-            updateCursorStatus();
-            renderSyntaxHighlight(msg.content, state.activeLine);
-            scheduleParse();
-            els.editor.setSelectionRange(Math.min(pos, msg.content.length), Math.min(pos, msg.content.length));
-            state.suppressWsBroadcast = false;
-          }
-        } else if (msg.type === "meta_sync" && msg.sender !== state.clientId) {
-          const r = await apiFetch(`/api/scripts/${encodeURIComponent(state.currentId)}/meta`);
-          if (r.ok) {
-            state.meta = await r.json();
-            renderShelf();
-            renderReviewsPanel();
-          }
-        }
-      } catch (_) {}
-    };
-  } catch (_) {}
+function connectRoomSocket(scriptId) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const tokQ = state.authToken ? `?token=${encodeURIComponent(state.authToken)}` : "";
+  return new WebSocket(`${proto}://${location.host}/api/ws/${encodeURIComponent(scriptId)}${tokQ}`);
 }
 
-function broadcastWs(payload) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify(payload));
+function showPeerCount(peers) {
+  const n = Math.max(1, peers || 1);
+  els.collabPill.textContent = `● ${n}`;
+  els.collabPill.title = `${n} writer(s) connected to ${state.currentId} (CRDT live)`;
+}
+
+function showPeerCursors(cursors) {
+  state.peerCursors = (cursors || []).filter((c) => c.client_id !== state.clientId);
+  renderSyntaxHighlight(els.editor.value, state.activeLine);
+}
+
+function onRoomEvent(msg) {
+  switch (msg.type) {
+    case "joined":
+      els.editor.readOnly = !msg.can_write;
+      showPeerCount(msg.peers);
+      showPeerCursors(msg.cursors);
+      break;
+    case "peers":
+      showPeerCount(msg.peers);
+      break;
+    case "cursors":
+      showPeerCursors(msg.cursors);
+      break;
+    case "meta_sync":
+      if (msg.sender !== state.clientId) refreshMeta();
+      break;
+    case "deleted":
+      detachDeletedScript();
+      showToast("Another writer deleted this script. Saving keeps your copy as a new file.");
+      break;
+    case "error":
+      showToast(msg.message);
+      break;
+    case "offline":
+      els.collabPill.textContent = "○";
+      els.collabPill.title = "Offline: reconnecting. Your edits are kept and merged afterwards.";
+      showPeerCursors([]);
+      break;
   }
 }
+
+state.room = new RoomSync({
+  clientId: state.clientId,
+  connect: connectRoomSocket,
+  onText: showRemoteText,
+  onEvent: onRoomEvent,
+});
 
 function connectFileWatcherSse() {
   try {
     const tokQ = state.authToken ? `?token=${encodeURIComponent(state.authToken)}` : "";
+    state.fileEvents?.close();
     const es = new EventSource(`/api/events${tokQ}`);
+    state.fileEvents = es;
     es.onmessage = async (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (data.type === "disk_change" && data.id === state.currentId && !state.dirty) {
-          await openSavedScript(state.currentId);
-          showToast("Reloaded external disk edit");
-        }
+        const id = state.currentId;
+        if (data.type !== "disk_change" || data.id !== id || state.isNew) return;
+        // Reading the script makes the server merge the file into the live room, if there is one.
+        const res = await apiFetch(`/api/scripts/${encodeURIComponent(id)}`);
+        if (!res.ok || state.room.live) return;
+        const detail = await res.json();
+        // Unsaved edits are merged with the file by the next save.
+        if (id === state.currentId && !state.dirty) state.room.saved(els.editor.value, detail.content);
       } catch (_) {}
     };
   } catch (_) {}
@@ -2633,7 +2747,9 @@ function getPaletteActions() {
         updateEditorContent(updated, true);
         showToast(`Renamed ${oldN} → ${newN} (${count} replacements)`);
       }),
-    openProduction: () =>
+    openProduction: async () => {
+      // Snapshots belong to a file.
+      if (state.isNew) await saveCurrentScript({ silent: true });
       openProductionModal({
         scriptId: state.currentId,
         content: els.editor.value,
@@ -2650,7 +2766,8 @@ function getPaletteActions() {
         },
         onJumpToLine: (ln) => jumpToLineAndPreview(ln),
         onExportBatchWatermarks: (recipients) => exportFormat("watermark-batch", recipients),
-      }),
+      });
+    },
     openSides: () =>
       openSidesModal(state.laidOut?.stats?.characters || [], state.sidesFilter, (newSides, downloadNow) => {
         state.sidesFilter = newSides;
@@ -2693,7 +2810,10 @@ function getPaletteActions() {
       }),
     openUsersAndShares: () =>
       openUsersAndSharesModal({
-        scriptId: state.currentId,
+        // Read when used: saving a new script first gives it its id.
+        get scriptId() {
+          return state.currentId;
+        },
         hasStoredToken: Boolean(state.authToken),
         ensureSaved: () => saveCurrentScript({ silent: true }),
         onAuthenticated: (authData) => setAuthSession(authData),
@@ -2956,7 +3076,7 @@ function bindEvents() {
     const content = document.getElementById("shelf-content").value.trim();
     state.meta.shelf = state.meta.shelf || [];
     state.meta.shelf.unshift({
-      id: Date.now().toString(36),
+      id: newRecordId(),
       kind,
       title,
       content,
@@ -2976,7 +3096,7 @@ function bindEvents() {
     if (!sel) return showToast("Select text in the editor first to send to The Shelf");
     state.meta.shelf = state.meta.shelf || [];
     state.meta.shelf.unshift({
-      id: Date.now().toString(36),
+      id: newRecordId(),
       kind: "cut",
       title: `Cut from Ln ${state.activeLine}`,
       content: sel,
@@ -2998,7 +3118,7 @@ function bindEvents() {
     if (!text) return;
     state.meta.review_threads = state.meta.review_threads || [];
     state.meta.review_threads.unshift({
-      id: Date.now().toString(36),
+      id: newRecordId(),
       line: state.activeLine,
       author,
       text,
@@ -3009,7 +3129,6 @@ function bindEvents() {
     document.getElementById("review-text").value = "";
     renderReviewsPanel();
     scheduleSaveMeta();
-    broadcastWs({ type: "meta_sync", sender: state.clientId });
   });
 
   // Lookbook & image asset upload
@@ -3068,14 +3187,9 @@ function bindEvents() {
   // Save, New, Universal Import / Melt PDF
   document.getElementById("btn-save").addEventListener("click", () => saveCurrentScript());
   document.getElementById("btn-new-script").addEventListener("click", () => {
-    const slug = `untitled-${Date.now().toString().slice(-4)}`;
-    state.currentId = slug;
-    state.compareSnapshotId = null;
-    els.slugInput.value = slug;
-    connectWsRoom(slug);
-    updateEditorContent(
-      `Title:\n    _**UNTITLED**_\nCredit: Written by\nAuthor: Your Name\n\n# Act I\n= Opening sequence\n\nINT. LOCATION - DAY\n\n`,
-      true
+    createScript(
+      "untitled",
+      `Title:\n    _**UNTITLED**_\nCredit: Written by\nAuthor: Your Name\n\n# Act I\n= Opening sequence\n\nINT. LOCATION - DAY\n\n`
     );
   });
 
@@ -3150,8 +3264,7 @@ async function init() {
   if (state.savedScripts.length > 0) {
     await openSavedScript(state.savedScripts[0].id);
   } else if (state.templates.length > 0) {
-    connectWsRoom(state.currentId);
-    updateEditorContent(state.templates[0].content, false, false);
+    updateEditorContent(state.templates[0].content, false);
   }
 }
 

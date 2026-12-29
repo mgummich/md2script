@@ -385,19 +385,6 @@ impl CrdtDoc {
         self.nodes.iter().filter(|n| n.deleted).count()
     }
 
-    /// Materialize wire-compatible `CrdtNode` records on demand for diagnostics or inspection.
-    pub fn materialize_nodes(&self) -> Vec<CrdtNode> {
-        self.nodes
-            .iter()
-            .map(|n| CrdtNode {
-                id: self.to_wire_id(n.id),
-                ch: n.ch,
-                deleted: n.deleted,
-                depth: n.depth,
-            })
-            .collect()
-    }
-
     /// Reclaim deleted tombstone nodes when the document is causally quiescent (`pending` empty),
     /// preserving surviving node IDs and clamping pre-order depths so memory stays `O(Visible)`.
     pub fn compact_tombstones(&mut self) -> usize {

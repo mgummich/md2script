@@ -604,6 +604,31 @@ pub(crate) fn db_find_user(conn: &Connection, username: &str) -> Result<Option<U
     .map_err(Into::into)
 }
 
+/// Returned instead of removing the only admin: with no accounts left, login turns itself off.
+#[derive(Debug)]
+pub struct LastAdminError;
+
+impl std::fmt::Display for LastAdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The last admin account cannot be deleted or demoted")
+    }
+}
+
+impl std::error::Error for LastAdminError {}
+
+fn ensure_another_admin(tx: &Transaction<'_>, username: &str) -> Result<()> {
+    let is_last_admin: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1 AND role = 'admin')
+            AND NOT EXISTS(SELECT 1 FROM users WHERE username <> ?1 AND role = 'admin')",
+        params![username],
+        |row| row.get(0),
+    )?;
+    if is_last_admin {
+        return Err(LastAdminError.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn db_upsert_user(
     conn: &mut Connection,
     username: &str,
@@ -622,6 +647,9 @@ pub(crate) fn db_upsert_user(
         .optional()?;
 
     let summary = if let Some((canonical_name, created_at)) = existing {
+        if role != UserRole::Admin {
+            ensure_another_admin(&tx, &canonical_name)?;
+        }
         tx.execute(
             "UPDATE users SET salt = '', password_hash = ?1, role = ?2 WHERE username = ?3",
             params![password_hash, role_to_str(role), canonical_name],
@@ -655,6 +683,7 @@ pub(crate) fn db_upsert_user(
 
 pub(crate) fn db_delete_user(conn: &mut Connection, username: &str) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_another_admin(&tx, username.trim())?;
     let removed = tx.execute(
         "DELETE FROM users WHERE username = ?1",
         params![username.trim()],
@@ -668,28 +697,6 @@ pub(crate) fn db_delete_user(conn: &mut Connection, username: &str) -> Result<bo
     }
     tx.commit()?;
     Ok(removed > 0)
-}
-
-pub(crate) fn db_load_sessions(conn: &Connection) -> Result<Vec<PersistedSession>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT token, username, role, created_unix, expires_unix
-         FROM sessions
-         ORDER BY created_unix ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        let role_str: String = row.get(2)?;
-        let created: i64 = row.get(3)?;
-        let expires: i64 = row.get(4)?;
-        Ok(PersistedSession {
-            token: row.get(0)?,
-            username: row.get(1)?,
-            role: role_from_str(&role_str),
-            created_unix: created.max(0) as u64,
-            expires_unix: expires.max(0) as u64,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
 }
 
 pub(crate) fn db_insert_session(
@@ -772,17 +779,6 @@ fn map_share_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareLink> {
         has_passcode: passcode_hash.is_some(),
         passcode_hash,
     })
-}
-
-pub(crate) fn db_load_all_shares(conn: &Connection) -> Result<Vec<ShareLink>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT token, script_id, label, created_by, created_at, expires_unix, passcode_hash
-         FROM share_links
-         ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map([], map_share_row)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
 }
 
 pub(crate) fn db_list_shares_for_script(
@@ -943,22 +939,6 @@ pub struct WorkspaceSearchHit {
     pub title: String,
     pub line: usize,
     pub snippet: String,
-}
-
-/// Fetch `(project, episode_code)` for all scripts in a single indexed scan without
-/// deserializing full lookbook, shelf, or review thread payloads.
-pub(crate) fn db_load_script_project_summaries(
-    conn: &Connection,
-) -> Result<HashMap<String, (String, Option<String>)>> {
-    let mut stmt = conn.prepare_cached("SELECT slug, project, episode_code FROM script_meta")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            (row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?),
-        ))
-    })?;
-    rows.collect::<rusqlite::Result<HashMap<_, _>>>()
-        .map_err(Into::into)
 }
 
 /// Fetch cached script listing summaries plus any script IDs with unflushed CRDT journal state
@@ -1372,40 +1352,6 @@ pub(crate) fn db_load_sprints(conn: &Connection) -> Result<SprintTracker> {
         daily_page_goal: page_goal.max(1) as usize,
         sessions,
     })
-}
-
-pub(crate) fn db_save_sprints_full(conn: &mut Connection, tracker: &SprintTracker) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO sprint_config (id, daily_word_goal, daily_page_goal)
-         VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET
-             daily_word_goal = excluded.daily_word_goal,
-             daily_page_goal = excluded.daily_page_goal",
-        params![
-            tracker.daily_word_goal as i64,
-            tracker.daily_page_goal as i64
-        ],
-    )?;
-    tx.execute("DELETE FROM sprint_entries", [])?;
-    for entry in &tracker.sessions {
-        tx.execute(
-            "INSERT INTO sprint_entries
-             (id, date, script_id, duration_minutes, words_delta, total_words, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                entry.id,
-                entry.date,
-                entry.script_id,
-                entry.duration_minutes as i64,
-                entry.words_delta,
-                entry.total_words as i64,
-                entry.created_at
-            ],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 /// Append a single sprint session and/or update daily goals in `O(1)` without rewriting

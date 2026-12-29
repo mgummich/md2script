@@ -97,9 +97,16 @@ As soon as you create your first user account (or set `MD2SCRIPT_AUTH_TOKEN`), a
 3. **Roles**:
    - **`admin`** — Full manuscript read/write/export access plus user creation, role assignment, and account deletion (`/api/auth/users`).
    - **`editor`** — Create, edit, snapshot, export, manage `/share/{token}` links, and co-edit over CRDT WebSockets.
-   - **`viewer`** — Read-only access; HTTP `POST`/`PUT`/`DELETE` mutations and mutating WebSocket messages (`crdt_ops`, `content_sync`, `meta_sync`) are blocked while live reading & cursor presence remain active.
+   - **`viewer`** — Read-only access; HTTP `POST`/`PUT`/`DELETE` mutations and mutating WebSocket messages (`crdt_ops`, `content_sync`) are blocked while live reading & cursor presence remain active.
 4. **Static Service Token (`MD2SCRIPT_AUTH_TOKEN`)**:
    - Setting `MD2SCRIPT_AUTH_TOKEN` (or `--auth-token`) enables headless CI/curl automation via `Authorization: Bearer <token>` with constant-time `subtle::ConstantTimeEq` verification.
+5. **Safeguards**:
+   - The last `admin` cannot be deleted or demoted.
+   - If the account database cannot be read, the API answers `503` instead of falling back to open access.
+   - Eight wrong sign-ins or share passcodes cause a one-minute block. Sign-ins are counted per account and connection address. `X-Forwarded-For` is ignored because callers can fake it, so behind a reverse proxy all visitors share the proxy's address.
+
+!!! warning "Reverse proxies must forward `Host`"
+    Live co-editing only accepts WebSockets whose `Origin` matches the `Host` header. If your proxy rewrites `Host`, writers stay offline with `403` on `/api/ws/`.
 
 ---
 

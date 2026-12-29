@@ -1544,13 +1544,20 @@ pub fn escape_html_or_xml(raw: &str) -> String {
     out
 }
 
+/// Lowercase file-name slug. Letters of every script are kept, so titles in Cyrillic or Kanji
+/// do not all collapse into the same fallback name.
 pub fn sanitize_slug(input: &str) -> String {
+    // File systems limit names to 255 bytes; this leaves room for suffixes and extensions.
+    const MAX_BYTES: usize = 180;
     let plain = plain_text_from_fountain(input);
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in plain.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if out.chars().count() >= 64 || out.len() >= MAX_BYTES {
+            break;
+        }
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
@@ -1563,13 +1570,23 @@ pub fn sanitize_slug(input: &str) -> String {
     if out.is_empty() {
         "screenplay".to_string()
     } else {
-        out.chars().take(64).collect()
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slugs_keep_every_alphabet_and_fit_in_a_file_name() {
+        assert_eq!(sanitize_slug("The Glass  Horizon!"), "the-glass-horizon");
+        assert_eq!(sanitize_slug("Война"), "война");
+        assert_ne!(sanitize_slug("羅生門"), sanitize_slug("七人の侍"));
+        assert_eq!(sanitize_slug("../../etc/passwd"), "etc-passwd");
+        assert!(sanitize_slug(&"羅".repeat(500)).len() <= 180);
+        assert!(!sanitize_slug("...").is_empty());
+    }
 
     #[test]
     fn parses_title_page_and_strict_fountain_elements() {
