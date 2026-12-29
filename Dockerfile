@@ -1,17 +1,25 @@
-FROM rust:1.85-alpine AS builder
-RUN apk add --no-cache build-base
+FROM rust:alpine AS builder
+RUN apk add --no-cache build-base musl-dev font-liberation \
+    && mkdir -p /out-fonts \
+    && find /usr/share/fonts -name 'Liberation*.ttf' -exec cp {} /out-fonts/ \; \
+    && test -f /out-fonts/LiberationMono-Regular.ttf
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked
+ENV CARGO_PROFILE_RELEASE_LTO=true \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+    CARGO_PROFILE_RELEASE_PANIC=abort
+RUN cargo build --release --locked --bin md2script
 
 FROM alpine:3.20
-RUN apk add --no-cache git ca-certificates font-liberation font-dejavu poppler-utils \
+RUN apk add --no-cache git ca-certificates \
+    && rm -rf /sbin/apk /etc/apk /lib/apk /usr/share/apk /var/cache/apk \
     && addgroup -S md2script \
     && adduser -S -G md2script md2script \
-    && mkdir -p /app /data/scripts /data/plugins \
+    && mkdir -p /app /data/scripts /data/plugins /usr/share/fonts/liberation \
     && chown -R md2script:md2script /app /data
 WORKDIR /app
+COPY --from=builder /out-fonts/*.ttf /usr/share/fonts/liberation/
 COPY --from=builder /app/target/release/md2script /usr/local/bin/md2script
 USER md2script
 VOLUME ["/data/scripts", "/data/plugins"]

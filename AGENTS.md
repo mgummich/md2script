@@ -21,7 +21,7 @@ make docs-check
 
 ## Stack & Key Dependencies
 
-- **Language / Runtime**: Rust Edition 2024 (`1.85+`), compiled natively + `wasm32-unknown-unknown` (`src/web/engine.wasm`), Vanilla ES Modules frontend (zero JS bundler).
+- **Language / Runtime**: Rust Edition 2024 (`1.88+` stable), compiled natively + `wasm32-unknown-unknown` (`src/web/engine.wasm`), Vanilla ES Modules frontend (zero JS bundler).
 - **HTTP / WebSocket / SSE**: `axum 0.8` (`ws`), `tokio 1` (multi-thread), `tower 0.5` (dev tests).
 - **Persistence & Auth**: `rusqlite 0.32` (`bundled` SQLite in WAL mode at `<scripts-dir>/.workspace/studio.db`), `argon2 0.5` (RFC 9106 Argon2id), `subtle 2` (constant-time token/legacy hash comparison).
 - **Publishing & Compression**: Pure-Rust ISO PDF 1.4 + binary `glyf`/`loca` TrueType subsetter, `flate2 1`, `quick-xml 0.43` (`.fdx`, `.docx`, `.epub`), `zip 2.6`.
