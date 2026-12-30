@@ -1,6 +1,9 @@
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
+use common::{ws_connect, ws_recv_text, ws_send_text};
 use md2script::fountain::parse_fountain;
 use md2script::interop::{export_fdx, import_fdx};
 use md2script::server::{AppState, ParseResponse, build_router, ensure_scripts_dir};
@@ -16,6 +19,7 @@ async fn full_screenwriting_suite_end_to_end() {
 
     let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
     state.auth_token = None;
+    state.history_dir = Some(tmp_dir.with_extension("history"));
     let app = build_router(state);
 
     // 1. Studio index & modular JS assets serve cleanly
@@ -2551,4 +2555,170 @@ fn property_fuzz_parser_pdf_melter_truetype_and_n_peer_crdt_convergence() {
             assert_eq!(restored.text(), converged);
         }
     }
+}
+
+#[tokio::test]
+async fn large_5000_line_paste_parse_and_ws_bulk_sync_converges_and_recovers() {
+    let dir = std::env::temp_dir().join(format!("md2script_5000_lines_{}", uuid::Uuid::new_v4()));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    ensure_scripts_dir(&dir).await.unwrap();
+
+    let scene_block = "\nINT. OBSERVATORY DOME - SUB-BASEMENT RELAY GALLERY - NIGHT\n= Elena checks the telemetry readout while the turbine shudders.\n\nCold starlight slices across the wet steel floor as hydraulic valves hiss in the dark. Elena kneels beside the auxiliary breaker panel and pries open the rusted inspection hatch. [[prop: brass sextant]]\n\nELENA\n(quietly, into headset)\nCut the primary power feed before the upper relay overloads and blows the array!\n\nTOMAS\nIt is mechanically locked from the lower sub-basement junction.\n";
+    let mut big_script = String::from("Title: THE GLASS HORIZON\nAuthor: Jane Doe\n\n# Act I\n");
+    while big_script.lines().count() < 5000 {
+        big_script.push_str(scene_block);
+    }
+    assert!(big_script.lines().count() >= 5000);
+    assert!(big_script.len() > 200_000);
+
+    // 1. Verify `/api/parse` with `include_grammar: false` skips POS tagging and omits default false/null run keys
+    let app = build_router(AppState::new(dir.clone(), PathBuf::from("src/web")));
+    let parse_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/parse")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": big_script,
+                        "include_grammar": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse_res.status(), StatusCode::OK);
+    let raw_bytes = to_bytes(parse_res.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let raw_json = std::str::from_utf8(&raw_bytes).unwrap();
+    assert!(
+        !raw_json.contains("\"bold\":false"),
+        "Compact JSON should omit default false span flags"
+    );
+    let parsed: ParseResponse = serde_json::from_slice(&raw_bytes).unwrap();
+    assert!(parsed.grammar.is_none());
+    assert!(parsed.laid_out.stats.page_count >= 120);
+    assert!(parsed.laid_out.stats.scene_count >= 400);
+
+    // 2. Verify bulk `content_sync` unflushed CRDT checkpoint + follow-up character-level `crdt_ops`
+    //    convergence + WAL SQLite crash recovery (without requiring Ctrl+S disk flush).
+    let bulk_crdt = md2script::crdt::CrdtDoc::from_initial_text(&big_script);
+    md2script::workspace::checkpoint_unflushed_crdt(&dir, "the-glass-horizon", 2, bulk_crdt)
+        .await
+        .unwrap();
+
+    let mut peer_b = md2script::crdt::CrdtDoc::from_initial_text(&big_script);
+    let mut edited_big = big_script.clone();
+    edited_big.push_str("\n> FADE OUT.\n");
+    let tail_ops = peer_b.local_edit_to_text("writer_b", &edited_big);
+    assert!(!tail_ops.is_empty());
+
+    md2script::workspace::append_crdt_journal_ops(
+        &dir,
+        "the-glass-horizon",
+        3,
+        "writer_b",
+        tail_ops,
+        peer_b,
+    )
+    .await
+    .unwrap();
+
+    // When loopback TCP binding is permitted (e.g. local dev & GitHub Actions CI), also exercise
+    // the live `/api/ws/{id}` WebSocket upgrade with a 200+ KB `content_sync` frame + `crdt_ops`.
+    if let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        let addr = listener.local_addr().unwrap();
+        let srv_app = build_router(AppState::new(dir.clone(), PathBuf::from("src/web")));
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, srv_app).await;
+        });
+
+        if let (Ok(mut ws_a), Ok(mut ws_b)) = (
+            ws_connect(addr, "/api/ws/the-glass-horizon").await,
+            ws_connect(addr, "/api/ws/the-glass-horizon").await,
+        ) {
+            let _ = ws_recv_text(&mut ws_a).await;
+            let _ = ws_recv_text(&mut ws_b).await;
+
+            ws_send_text(
+                &mut ws_a,
+                &serde_json::json!({
+                    "type": "content_sync",
+                    "sender": "writer_a",
+                    "base_revision": 3,
+                    "content": big_script,
+                })
+                .to_string(),
+            )
+            .await;
+
+            let mut b_synced = false;
+            for _ in 0..8 {
+                let txt = ws_recv_text(&mut ws_b).await;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("content_sync")
+                {
+                    b_synced = true;
+                    break;
+                }
+            }
+            assert!(b_synced, "Peer B did not receive 5,000-line content_sync");
+
+            let mut b_live = md2script::crdt::CrdtDoc::from_initial_text(&big_script);
+            let live_ops = b_live.local_edit_to_text("writer_b", &edited_big);
+            ws_send_text(
+                &mut ws_b,
+                &serde_json::json!({
+                    "type": "crdt_ops",
+                    "sender": "writer_b",
+                    "ops": live_ops,
+                })
+                .to_string(),
+            )
+            .await;
+
+            let mut a_got_ops = false;
+            for _ in 0..8 {
+                let txt = ws_recv_text(&mut ws_a).await;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("crdt_ops")
+                {
+                    a_got_ops = true;
+                    break;
+                }
+            }
+            assert!(a_got_ops, "Peer A did not receive follow-up crdt_ops");
+        }
+        srv_task.abort();
+    }
+
+    // 3. Simulate server restart before Ctrl+S: a fresh `AppState` must recover all 5,000+ lines + tail ops from WAL SQLite!
+    let restarted_app = build_router(AppState::new(dir.clone(), PathBuf::from("src/web")));
+    let get_res = restarted_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/scripts/the-glass-horizon")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let detail: serde_json::Value = serde_json::from_slice(
+        &to_bytes(get_res.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        detail.get("content").and_then(|c| c.as_str()),
+        Some(edited_big.as_str())
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

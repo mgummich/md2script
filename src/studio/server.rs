@@ -17,23 +17,31 @@ use crate::layout::{
 use crate::lookup::{GrammarReport, LookupResponse, analyze_grammar, lookup_word};
 use crate::names::{NameSearchResponse, search_character_names};
 use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
-use crate::store::{FtsScriptSyncEntry, ScriptCacheUpdate, WorkspaceSearchHit};
+use crate::store::{
+    FtsScriptSyncEntry, HydratedCrdtRoom, LastAdminError, ScriptCacheUpdate, WorkspaceSearchHit,
+};
+use crate::studio::history::default_history_dir;
+use crate::studio::room::{Author, Journal, RoomUpdate};
+pub use crate::studio::room::{PeerCursor, RoomState};
 use crate::templates::{FEATURE_FILM_TEMPLATE, ScriptTemplate, builtin_templates};
 use crate::workspace::{
     PluginDescriptor, ScriptWorkspaceMeta, ShareAccessResult, ShareLink, SnapshotRecord,
     SnapshotSummary, SprintEntry, SprintTracker, UserRole, UserSummary, append_crdt_journal_ops,
-    checkpoint_crdt_for_disk, create_or_update_user, create_persisted_session,
-    create_share_link_with_options, create_snapshot, delete_script_workspace_records,
-    delete_share_link, delete_user, get_snapshot, has_any_users, hydrate_crdt_room, list_plugins,
-    list_share_links_for_script, list_snapshots, list_users, load_script_meta, load_sprints,
-    load_workspace_script_index, record_sprint_session, recover_unflushed_manuscript,
-    resolve_persisted_session, revoke_persisted_session, save_script_meta, search_workspace,
-    spawn_file_watcher, sync_fts_scripts, three_way_merge_lines, upsert_script_cache_entries,
-    verify_share_link_access, verify_user_credentials,
+    checkpoint_crdt_for_disk, checkpoint_unflushed_crdt, create_or_update_user,
+    create_persisted_session, create_share_link_with_options, create_snapshot,
+    delete_script_workspace_records, delete_share_link, delete_user, get_snapshot, has_any_users,
+    hydrate_crdt_room, list_plugins, list_share_links_for_script, list_snapshots, list_users,
+    load_script_meta, load_sprints, load_workspace_script_index, merge_and_save_script_meta,
+    record_sprint_session, recover_unflushed_manuscript, resolve_persisted_session,
+    revoke_persisted_session, save_script_meta, search_workspace, spawn_file_watcher,
+    sync_fts_scripts, three_way_merge_lines, upsert_script_cache_entries, verify_share_link_access,
+    verify_user_credentials,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -48,6 +56,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
@@ -69,24 +78,6 @@ const EMBEDDED_WASM_WORKER_JS: &str = include_str!("../web/wasm_worker.js");
 const EMBEDDED_ENGINE_WASM: &[u8] = include_bytes!("../web/engine.wasm");
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../web/manifest.json");
 const EMBEDDED_SW_JS: &str = include_str!("../web/sw.js");
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeerCursor {
-    pub client_id: String,
-    pub username: String,
-    pub color: String,
-    pub line: usize,
-    pub col: usize,
-}
-
-pub struct RoomState {
-    pub tx: broadcast::Sender<String>,
-    pub revision: u64,
-    pub content: String,
-    pub crdt: CrdtDoc,
-    pub history: Vec<(u64, String)>,
-    pub cursors: HashMap<String, PeerCursor>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
@@ -111,6 +102,8 @@ pub struct AppState {
     pub scripts_dir: PathBuf,
     pub web_dir: PathBuf,
     pub plugins_dir: PathBuf,
+    /// Git repository for snapshots, outside `scripts_dir`. Without it they are only in SQLite.
+    pub history_dir: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub fs_events_tx: broadcast::Sender<String>,
     pub rooms: Arc<RwLock<HashMap<String, RoomState>>>,
@@ -119,6 +112,10 @@ pub struct AppState {
     auth_failures: Arc<Mutex<HashMap<String, AuthAttemptWindow>>>,
     argon2_semaphore: Arc<Semaphore>,
     heavy_job_semaphore: Arc<Semaphore>,
+    /// Held from changing a script until it is journaled, written and broadcast, so all of these
+    /// happen in one order. Always taken before `rooms`.
+    /// shortcut: one lock for all scripts, use one per script if many rooms type at once.
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -128,6 +125,7 @@ impl AppState {
             .map(|n| n.get())
             .unwrap_or(4);
         Self {
+            history_dir: default_history_dir(&scripts_dir),
             scripts_dir,
             web_dir,
             plugins_dir: PathBuf::from("plugins"),
@@ -141,6 +139,7 @@ impl AppState {
             auth_failures: Arc::new(Mutex::new(HashMap::new())),
             argon2_semaphore: Arc::new(Semaphore::new(cores.clamp(2, 8))),
             heavy_job_semaphore: Arc::new(Semaphore::new((cores * 2).clamp(4, 16))),
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -149,13 +148,21 @@ impl AppState {
         self
     }
 
-    async fn has_users(&self) -> bool {
+    /// Whether login is required because accounts exist. A database error is an error, never
+    /// "no users": that answer would give anonymous callers admin rights.
+    async fn has_users(&self) -> Result<bool, (StatusCode, String)> {
         if let Some(cached) = *self.has_users_cache.read().await {
-            return cached;
+            return Ok(cached);
         }
-        let exists = has_any_users(&self.scripts_dir).await;
+        let exists = has_any_users(&self.scripts_dir).await.map_err(|e| {
+            eprintln!("md2script: cannot read user accounts: {e:#}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "User accounts are unavailable".to_string(),
+            )
+        })?;
         *self.has_users_cache.write().await = Some(exists);
-        exists
+        Ok(exists)
     }
 
     async fn evict_user_sessions(&self, username: &str) {
@@ -280,6 +287,10 @@ fn percent_encode_component(raw: &str) -> String {
     out
 }
 
+fn default_parse_include_grammar() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ParseRequest {
     pub content: String,
@@ -290,6 +301,8 @@ pub struct ParseRequest {
     pub compare_snapshot_id: Option<String>,
     #[serde(default)]
     pub character_groups: HashMap<String, String>,
+    #[serde(default = "default_parse_include_grammar")]
+    pub include_grammar: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -394,11 +407,28 @@ pub struct SavedScriptDetail {
     pub meta: ScriptWorkspaceMeta,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SaveScriptRequest {
     pub id: Option<String>,
     pub content: String,
     pub project: Option<String>,
+    /// Start a new script. If the name is taken, a free one is chosen and returned.
+    #[serde(default)]
+    pub create: bool,
+    /// The sender is connected to the script's room, whose text is saved instead of `content`.
+    #[serde(default)]
+    pub live: bool,
+    /// Text the sender started from. Changes others made since then are merged, not replaced.
+    pub base_content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveMetaRequest {
+    #[serde(flatten)]
+    pub meta: ScriptWorkspaceMeta,
+    /// Metadata the sender started from. Without it, `meta` replaces what is stored.
+    pub base: Option<ScriptWorkspaceMeta>,
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,7 +592,9 @@ async fn resolve_session_from_token(state: &AppState, tok: &str) -> Option<AuthS
         });
     }
     let now_unix = Utc::now().timestamp().max(0) as u64;
-    if let Some(mem) = state.sessions.read().await.get(tok).cloned() {
+    // Bound first so the read guard is released before the write lock below is requested.
+    let cached = state.sessions.read().await.get(tok).cloned();
+    if let Some(mem) = cached {
         if mem.expires_unix == 0 || mem.expires_unix > now_unix {
             return Some(mem);
         }
@@ -601,7 +633,10 @@ async fn optional_auth_middleware(
         return next.run(req).await;
     }
 
-    let has_users = state.has_users().await;
+    let has_users = match state.has_users().await {
+        Ok(exists) => exists,
+        Err(unavailable) => return unavailable.into_response(),
+    };
     let auth_required = state.auth_token.is_some() || has_users;
     let maybe_tok = extract_request_token(&req);
     let resolved_session = match maybe_tok {
@@ -1011,23 +1046,25 @@ async fn serve_plugin_file(
         .into_response())
 }
 
-async fn api_health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let has_users = state.has_users().await;
-    Json(serde_json::json!({
+async fn api_health(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let has_users = state.has_users().await?;
+    Ok(Json(serde_json::json!({
         "status": "ok",
         "engine": "md2script-rust",
         "fountain_spec": "1.1",
         "auth_required": state.auth_token.is_some() || has_users,
         "has_users": has_users,
         "version": env!("CARGO_PKG_VERSION"),
-    }))
+    })))
 }
 
 async fn api_auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Json<serde_json::Value> {
-    let has_users = state.has_users().await;
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let has_users = state.has_users().await?;
     let auth_required = state.auth_token.is_some() || has_users;
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -1040,27 +1077,27 @@ async fn api_auth_status(
         _ => None,
     };
 
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "auth_required": auth_required,
         "has_users": has_users,
         "authenticated": !auth_required || session.is_some(),
         "username": session.as_ref().map(|s| s.username.as_str()).unwrap_or(if auth_required { "" } else { "local" }),
         "role": session.as_ref().map(|s| s.role).unwrap_or(UserRole::Admin),
-    }))
+    })))
 }
 
 async fn api_auth_login(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let client_tag = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
+    // The socket address, not X-Forwarded-For: callers can put anything in that header.
+    let client_tag = peer.map_or_else(
+        || "local".to_string(),
+        |Extension(ConnectInfo(addr))| addr.ip().to_string(),
+    );
+    // Guesses at the shared access token count together, whatever username they come with.
+    let token_rate_key = format!("token:{client_tag}");
     let rate_key = format!(
         "login:{}:{}",
         client_tag,
@@ -1073,6 +1110,9 @@ async fn api_auth_login(
     state.check_auth_rate_limit(&rate_key).await?;
 
     // 1. Direct shared studio token login
+    if req.token.is_some() {
+        state.check_auth_rate_limit(&token_rate_key).await?;
+    }
     if let Some(provided_tok) = req
         .token
         .as_deref()
@@ -1093,6 +1133,8 @@ async fn api_auth_login(
     if let (Some(u), Some(p)) = (req.username.as_deref(), req.password.as_deref()) {
         let verified_user = {
             let _permit = state.acquire_argon2_permit().await?;
+            // Checked again after queueing, so a burst of parallel guesses cannot slip through.
+            state.check_auth_rate_limit(&rate_key).await?;
             verify_user_credentials(&state.scripts_dir, u, p).await
         };
         if let Some(user) = verified_user {
@@ -1122,6 +1164,8 @@ async fn api_auth_login(
             })));
         }
         if let Some(ref expected) = state.auth_token
+            // Checked only now, because parallel guesses may have failed while this one queued.
+            && state.check_auth_rate_limit(&token_rate_key).await.is_ok()
             && token_matches_constant_time(p.trim(), expected)
         {
             state.clear_auth_failures(&rate_key).await;
@@ -1134,6 +1178,9 @@ async fn api_auth_login(
     }
 
     state.record_auth_failure(rate_key).await;
+    if state.auth_token.is_some() {
+        state.record_auth_failure(token_rate_key).await;
+    }
     Err((
         StatusCode::UNAUTHORIZED,
         "Invalid username, password, or access token".into(),
@@ -1165,7 +1212,9 @@ async fn api_upsert_user(
     Extension(session): Extension<AuthSession>,
     Json(req): Json<UpsertUserRequest>,
 ) -> Result<Json<UserSummary>, (StatusCode, String)> {
-    let any_users = has_any_users(&state.scripts_dir).await;
+    let any_users = has_any_users(&state.scripts_dir)
+        .await
+        .map_err(internal_err)?;
     if any_users && session.role != UserRole::Admin {
         return Err((StatusCode::FORBIDDEN, "Admin role required".into()));
     }
@@ -1196,10 +1245,14 @@ async fn api_delete_user(
     }
     let deleted = delete_user(&state.scripts_dir, &username)
         .await
-        .map_err(internal_err)?;
+        .map_err(|e| {
+            if e.is::<LastAdminError>() {
+                (StatusCode::CONFLICT, e.to_string())
+            } else {
+                internal_err(e)
+            }
+        })?;
     state.evict_user_sessions(&username).await;
-    let still_has = has_any_users(&state.scripts_dir).await;
-    *state.has_users_cache.write().await = Some(still_has);
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -1207,7 +1260,7 @@ async fn api_list_script_shares(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<Vec<ShareLink>> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     Json(list_share_links_for_script(&state.scripts_dir, &slug).await)
 }
 
@@ -1217,7 +1270,7 @@ async fn api_create_script_share(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CreateShareRequest>,
 ) -> Result<Json<ShareLink>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     if resolve_existing_script(&state.scripts_dir, &slug)
         .await
         .is_none()
@@ -1265,6 +1318,7 @@ async fn resolve_verified_share(
     state.check_auth_rate_limit(&rate_key).await?;
     let outcome = {
         let _permit = state.acquire_argon2_permit().await?;
+        state.check_auth_rate_limit(&rate_key).await?;
         verify_share_link_access(&state.scripts_dir, token, passcode).await
     };
     match outcome {
@@ -1342,6 +1396,7 @@ async fn api_public_share_pdf(
 ) -> Result<Response, (StatusCode, String)> {
     let pass = extract_share_passcode(&query, &headers);
     let (share, content) = load_verified_shared_script(&state, &token, pass).await?;
+    let _permit = state.acquire_heavy_job_permit().await?;
     let doc = parse_fountain(&content);
     let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
     let pdf = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
@@ -1360,14 +1415,9 @@ async fn serve_public_share_page(
     headers: HeaderMap,
 ) -> Result<Html<String>, (StatusCode, String)> {
     let pass = extract_share_passcode(&query, &headers);
-    let share = match verify_share_link_access(&state.scripts_dir, &token, pass).await {
-        ShareAccessResult::NotFound => {
-            return Err((StatusCode::NOT_FOUND, "Share link invalid".into()));
-        }
-        ShareAccessResult::Expired => {
-            return Err((StatusCode::GONE, "Share link has expired".into()));
-        }
-        ShareAccessResult::PasscodeRequired => {
+    let share = match resolve_verified_share(&state, &token, pass).await {
+        Ok(link) => link,
+        Err((StatusCode::UNAUTHORIZED, _)) => {
             let prompt_html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Protected Table Read</title></head>
             <body style="background:#0f1115;color:#e8ecf4;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
               <form method="GET" style="background:#161920;padding:24px 28px;border-radius:10px;border:1px solid #2b313f;display:flex;flex-direction:column;gap:12px;min-width:300px">
@@ -1379,7 +1429,7 @@ async fn serve_public_share_page(
             </body></html>"#;
             return Ok(Html(prompt_html.to_string()));
         }
-        ShareAccessResult::Granted(link) => link,
+        Err(other) => return Err(other),
     };
     let path = resolve_existing_script(&state.scripts_dir, &share.script_id)
         .await
@@ -1516,7 +1566,7 @@ async fn resolve_baseline_and_changed(
         return (Some(old_text.to_string()), changed);
     }
     if let (Some(sid), Some(snap_id)) = (script_id, compare_snapshot_id) {
-        let slug = sanitize_slug(sid);
+        let slug = resolve_script_id(&state.scripts_dir, sid).await;
         if let Some(snap) = get_snapshot(&state.scripts_dir, &slug, snap_id).await {
             let changed = compute_changed_lines(&snap.content, current_content);
             return (Some(snap.content), changed);
@@ -1549,7 +1599,8 @@ async fn prepare_laid_out_script(
     .await;
 
     if let Some(sid) = script_id {
-        let meta = load_script_meta(&state.scripts_dir, &sanitize_slug(sid)).await;
+        let slug = resolve_script_id(&state.scripts_dir, sid).await;
+        let meta = load_script_meta(&state.scripts_dir, &slug).await;
         if groups.is_empty() {
             groups = meta.character_groups;
         }
@@ -1581,11 +1632,11 @@ async fn api_parse(
     )
     .await;
     let analytics = analyze_script(&doc, &laid, &groups);
-    let grammar = analyze_grammar(&req.content);
+    let grammar = req.include_grammar.then(|| analyze_grammar(&req.content));
     Json(ParseResponse {
         laid_out: laid,
         analytics,
-        grammar: Some(grammar),
+        grammar,
     })
 }
 
@@ -1839,7 +1890,8 @@ async fn api_report(
     if groups.is_empty()
         && let Some(ref sid) = req.script_id
     {
-        groups = load_script_meta(&state.scripts_dir, &sanitize_slug(sid))
+        let slug = resolve_script_id(&state.scripts_dir, sid).await;
+        groups = load_script_meta(&state.scripts_dir, &slug)
             .await
             .character_groups;
     }
@@ -1974,7 +2026,7 @@ async fn api_get_script(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     let path = resolve_existing_script(&state.scripts_dir, &slug)
         .await
         .ok_or_else(|| {
@@ -2006,17 +2058,19 @@ async fn api_save_script(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveScriptRequest>,
 ) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
-    let base_name = req
+    let requested = req
         .id
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| infer_script_title(&req.content, "untitled-script"));
-    let slug = sanitize_slug(&base_name);
-    if let Some(proj) = req.project {
-        let mut meta = load_script_meta(&state.scripts_dir, &slug).await;
-        meta.project = proj;
-        let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
-    }
-    write_script_to_disk(&state, &slug, &req.content).await
+    let _persist = state.persist_lock.lock().await;
+    let slug = if req.create {
+        unused_script_id(&state, &requested).await
+    } else {
+        resolve_script_id(&state.scripts_dir, &requested).await
+    };
+    set_script_project(&state, &slug, req.project.as_deref()).await;
+    write_script_locked(&state, &slug, &req).await.map(Json)
 }
 
 async fn api_put_script(
@@ -2024,20 +2078,17 @@ async fn api_put_script(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<SaveScriptRequest>,
 ) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
-    if let Some(proj) = req.project {
-        let mut meta = load_script_meta(&state.scripts_dir, &slug).await;
-        meta.project = proj;
-        let _ = save_script_meta(&state.scripts_dir, &slug, &meta).await;
-    }
-    write_script_to_disk(&state, &slug, &req.content).await
+    let _persist = state.persist_lock.lock().await;
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
+    set_script_project(&state, &slug, req.project.as_deref()).await;
+    write_script_locked(&state, &slug, &req).await.map(Json)
 }
 
 async fn api_delete_script(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     let path = resolve_existing_script(&state.scripts_dir, &slug)
         .await
         .ok_or_else(|| {
@@ -2046,8 +2097,13 @@ async fn api_delete_script(
                 format!("Script '{}' not found", slug),
             )
         })?;
+    let _persist = state.persist_lock.lock().await;
     tokio::fs::remove_file(path).await.map_err(internal_err)?;
-    state.rooms.write().await.remove(&slug);
+    if let Some(room) = state.rooms.write().await.remove(&slug) {
+        let _ = room
+            .tx
+            .send(serde_json::json!({ "type": "deleted" }).to_string());
+    }
     let _ = delete_script_workspace_records(&state.scripts_dir, &slug).await;
     Ok(Json(serde_json::json!({ "deleted": slug })))
 }
@@ -2056,27 +2112,34 @@ async fn api_get_script_meta(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<ScriptWorkspaceMeta> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     Json(load_script_meta(&state.scripts_dir, &slug).await)
 }
 
 async fn api_put_script_meta(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    Json(meta): Json<ScriptWorkspaceMeta>,
+    Json(req): Json<SaveMetaRequest>,
 ) -> Result<Json<ScriptWorkspaceMeta>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
-    save_script_meta(&state.scripts_dir, &slug, &meta)
+    let _persist = state.persist_lock.lock().await;
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
+    let saved = merge_and_save_script_meta(&state.scripts_dir, &slug, req.base, req.meta)
         .await
         .map_err(internal_err)?;
-    Ok(Json(meta))
+    // Announced here, after saving, so peers that refetch get the new version.
+    if let Some(room) = state.rooms.read().await.get(&slug) {
+        let _ = room
+            .tx
+            .send(serde_json::json!({ "type": "meta_sync", "sender": req.client_id }).to_string());
+    }
+    Ok(Json(saved))
 }
 
 async fn api_list_snapshots(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<Vec<SnapshotSummary>> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     Json(list_snapshots(&state.scripts_dir, &slug).await)
 }
 
@@ -2085,14 +2148,22 @@ async fn api_create_snapshot(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CreateSnapshotRequest>,
 ) -> Result<Json<SnapshotRecord>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
-    let _ = write_script_to_disk(&state, &slug, &req.content).await?;
+    let _persist = state.persist_lock.lock().await;
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
+    // With writers connected, the snapshot is of the shared text, not of one browser's copy.
+    let save = SaveScriptRequest {
+        content: req.content,
+        live: true,
+        ..SaveScriptRequest::default()
+    };
+    let saved = write_script_locked(&state, &slug, &save).await?;
     let snap = create_snapshot(
         &state.scripts_dir,
+        state.history_dir.as_deref(),
         &slug,
         &req.label,
         req.revision_color,
-        &req.content,
+        &saved.content,
     )
     .await
     .map_err(internal_err)?;
@@ -2103,7 +2174,7 @@ async fn api_get_snapshot(
     State(state): State<Arc<AppState>>,
     AxumPath((id, snap_id)): AxumPath<(String, String)>,
 ) -> Result<Json<SnapshotRecord>, (StatusCode, String)> {
-    let slug = sanitize_slug(&id);
+    let slug = resolve_script_id(&state.scripts_dir, &id).await;
     let snap = get_snapshot(&state.scripts_dir, &slug, &snap_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Snapshot not found".into()))?;
@@ -2123,7 +2194,7 @@ async fn api_log_sprint(
         Some(SprintEntry {
             id: Uuid::new_v4().to_string(),
             date: now.format("%Y-%m-%d").to_string(),
-            script_id: sanitize_slug(&req.script_id),
+            script_id: resolve_script_id(&state.scripts_dir, &req.script_id).await,
             duration_minutes: req.duration_minutes,
             words_delta: req.words_delta,
             total_words: req.total_words,
@@ -2219,7 +2290,20 @@ async fn api_get_asset(
     } else {
         "application/octet-stream"
     };
-    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+    // SVG can carry scripts. Without these headers, one opened from this origin could read the
+    // viewer's stored login.
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn api_list_plugins(State(state): State<Arc<AppState>>) -> Json<Vec<PluginDescriptor>> {
@@ -2242,15 +2326,80 @@ async fn api_sse_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+/// Browsers let any website open a WebSocket here, so the page's origin must be this server.
+/// Clients that are not browsers send no `Origin` and are let through.
+fn is_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some((_, origin_host)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+        return false;
+    };
+    // Reverse proxies may rewrite `Host` or drop its port. Page scripts can set neither header.
+    ["host", "x-forwarded-host"]
+        .into_iter()
+        .filter_map(|name| headers.get(name)?.to_str().ok())
+        .any(|host| {
+            origin_host.eq_ignore_ascii_case(host)
+                || origin_host
+                    .rsplit_once(':')
+                    .is_some_and(|(name, _port)| name.eq_ignore_ascii_case(host))
+        })
+}
+
 async fn api_ws_room(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<AuthSession>,
     AxumPath(id): AxumPath<String>,
-) -> impl IntoResponse {
-    let room_id = sanitize_slug(&id);
+    headers: HeaderMap,
+) -> Response {
+    if !is_same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Cross-origin WebSocket refused").into_response();
+    }
+    let room_id = resolve_script_id(&state.scripts_dir, &id).await;
     let can_write = session.role != UserRole::Viewer;
     ws.on_upgrade(move |socket| handle_ws_client(socket, state, room_id, can_write))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMessage {
+    CrdtOps {
+        #[serde(default)]
+        sender: String,
+        epoch: Option<String>,
+        ops: Vec<CrdtOp>,
+    },
+    ContentSync {
+        #[serde(default)]
+        sender: String,
+        epoch: Option<String>,
+        base_content: Option<String>,
+        content: String,
+    },
+    CursorMove {
+        #[serde(default)]
+        sender: String,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        color: String,
+        #[serde(default)]
+        line: usize,
+        #[serde(default)]
+        col: usize,
+    },
+    /// Never relayed: a peer could otherwise forge server messages.
+    #[serde(other)]
+    Unknown,
+}
+
+enum AfterMessage {
+    Continue,
+    Tell(String),
+    /// The client is out of step. It reconnects and merges by text.
+    Close,
 }
 
 async fn handle_ws_client(
@@ -2259,341 +2408,324 @@ async fn handle_ws_client(
     room_id: String,
     can_write: bool,
 ) {
-    // Hydrate from WAL SQLite CRDT checkpoint + op log outside the room write lock when
-    // the room is not yet resident in memory.
-    let pre_hydrated = if state.rooms.read().await.contains_key(&room_id) {
-        None
-    } else {
-        let existing_path = resolve_existing_script(&state.scripts_dir, &room_id).await;
-        let initial_disk = match &existing_path {
-            Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
-            None => String::new(),
-        };
-        let hydrated = hydrate_crdt_room(&state.scripts_dir, &room_id, &initial_disk)
-            .await
-            .unwrap_or_else(|_| crate::store::HydratedCrdtRoom {
-                revision: 1,
-                content: initial_disk.clone(),
-                crdt: CrdtDoc::from_initial_text(&initial_disk),
-                recovered_from_journal: false,
-            });
-        if hydrated.recovered_from_journal
-            && let Some(ref p) = existing_path
-        {
-            let _ = tokio::fs::write(p, &hydrated.content).await;
-        }
-        Some(hydrated)
+    let connection = Uuid::new_v4().simple().to_string();
+    let Some((tx, mut rx, welcome)) = join_room(&state, &room_id, &connection, can_write).await
+    else {
+        return;
     };
+    let mut client_id: Option<String> = None;
 
-    let (tx, mut rx, cur_rev, cur_cursors, crdt_snap) = {
-        let mut rooms = state.rooms.write().await;
-        let room = rooms.entry(room_id.clone()).or_insert_with(|| {
-            let (tx, _) = broadcast::channel(128);
-            let h = pre_hydrated.unwrap_or_else(|| crate::store::HydratedCrdtRoom {
-                revision: 1,
-                content: String::new(),
-                crdt: CrdtDoc::new(),
-                recovered_from_journal: false,
-            });
-            RoomState {
-                tx,
-                revision: h.revision,
-                content: h.content.clone(),
-                crdt: h.crdt,
-                history: vec![(h.revision, h.content)],
-                cursors: HashMap::new(),
-            }
-        });
-        let rx = room.tx.subscribe();
-        let list: Vec<PeerCursor> = room.cursors.values().cloned().collect();
-        let snap = serde_json::to_value(&room.crdt).unwrap_or(serde_json::Value::Null);
-        (room.tx.clone(), rx, room.revision, list, snap)
-    };
-
-    let welcome = serde_json::json!({
-        "type": "joined",
-        "room": room_id,
-        "peers": tx.receiver_count(),
-        "revision": cur_rev,
-        "cursors": cur_cursors,
-        "crdt_state": crdt_snap,
-    })
-    .to_string();
-    let _ = socket.send(Message::Text(welcome.into())).await;
-    let _ = tx.send(
-        serde_json::json!({
-            "type": "peers",
-            "peers": tx.receiver_count(),
-        })
-        .to_string(),
-    );
-
-    let mut tracked_client_id: Option<String> = None;
-
-    loop {
-        tokio::select! {
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(txt))) => {
-                        let raw_str = txt.to_string();
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_str) {
-                            let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            let mut evicted_old_cid: Option<String> = None;
-                            if let Some(cid) = val.get("sender").and_then(|v| v.as_str()) {
-                                let clean_cid: String = cid.trim().chars().take(48).collect();
-                                if !clean_cid.is_empty() {
-                                    if let Some(ref prev) = tracked_client_id
-                                        && prev != &clean_cid
-                                    {
-                                        evicted_old_cid = Some(prev.clone());
-                                    }
-                                    tracked_client_id = Some(clean_cid);
+    if socket.send(Message::Text(welcome.into())).await.is_ok() {
+        let _ = tx.send(peers_message(tx.receiver_count()));
+        loop {
+            tokio::select! {
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let outcome = handle_client_message(
+                            &state, &room_id, &connection, can_write, &mut client_id, &text,
+                        )
+                        .await;
+                        match outcome {
+                            AfterMessage::Continue => {}
+                            AfterMessage::Tell(reply) => {
+                                if socket.send(Message::Text(reply.into())).await.is_err() {
+                                    break;
                                 }
                             }
-                            if let Some(old_cid) = evicted_old_cid {
-                                let mut rooms = state.rooms.write().await;
-                                if let Some(room) = rooms.get_mut(&room_id) {
-                                    room.cursors.remove(&old_cid);
-                                }
-                            }
-                            if !can_write && matches!(msg_type, "crdt_ops" | "content_sync" | "meta_sync") {
-                                let err_msg = serde_json::json!({
-                                    "type": "error",
-                                    "message": "Forbidden: viewer role has read-only access",
-                                })
-                                .to_string();
-                                let _ = socket.send(Message::Text(err_msg.into())).await;
-                                continue;
-                            }
-
-                            match msg_type {
-                                "crdt_ops" => {
-                                    let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let ops: Vec<CrdtOp> = val
-                                        .get("ops")
-                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                        .unwrap_or_default();
-                                    if !ops.is_empty() {
-                                        let (payload, journal_batch) = {
-                                            let mut rooms = state.rooms.write().await;
-                                            if let Some(room) = rooms.get_mut(&room_id) {
-                                                room.crdt.apply_ops(&ops);
-                                                let next_txt = room.crdt.text();
-                                                room.revision += 1;
-                                                room.content = next_txt.clone();
-                                                room.history.push((room.revision, next_txt));
-                                                if room.history.len() > 36 {
-                                                    room.history.remove(0);
-                                                }
-                                                let msg = serde_json::json!({
-                                                    "type": "crdt_ops",
-                                                    "sender": sender,
-                                                    "revision": room.revision,
-                                                    "ops": ops,
-                                                })
-                                                .to_string();
-                                                (msg, Some((room.revision, room.crdt.clone())))
-                                            } else {
-                                                (raw_str, None)
-                                            }
-                                        };
-                                        if let Some((rev, crdt_snap)) = journal_batch {
-                                            let _ = append_crdt_journal_ops(
-                                                &state.scripts_dir,
-                                                &room_id,
-                                                rev,
-                                                &sender,
-                                                ops,
-                                                crdt_snap,
-                                            )
-                                            .await;
-                                        }
-                                        let _ = tx.send(payload);
-                                    }
-                                }
-                                "content_sync" => {
-                                    let sender = val.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let incoming_content = val.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let base_rev = val.get("base_revision").and_then(|v| v.as_u64());
-
-                                    let (broadcast_payload, journal_batch) = {
-                                        let mut rooms = state.rooms.write().await;
-                                        if let Some(room) = rooms.get_mut(&room_id) {
-                                            let did_merge;
-                                            let next_content = match base_rev {
-                                                Some(br) if br < room.revision && !room.content.is_empty() => {
-                                                    let base_snap = room
-                                                        .history
-                                                        .iter()
-                                                        .find(|(r, _)| *r == br)
-                                                        .map(|(_, c)| c.as_str())
-                                                        .or_else(|| room.history.first().map(|(_, c)| c.as_str()))
-                                                        .unwrap_or(&room.content);
-                                                    did_merge = true;
-                                                    three_way_merge_lines(base_snap, &room.content, &incoming_content)
-                                                }
-                                                _ => {
-                                                    did_merge = false;
-                                                    incoming_content
-                                                }
-                                            };
-                                            let delta_ops = room.crdt.local_edit_to_text(
-                                                if sender.is_empty() { "server" } else { &sender },
-                                                &next_content,
-                                            );
-                                            room.revision += 1;
-                                            room.content = next_content.clone();
-                                            room.history.push((room.revision, next_content.clone()));
-                                            if room.history.len() > 36 {
-                                                room.history.remove(0);
-                                            }
-                                            let msg = serde_json::json!({
-                                                "type": "content_sync",
-                                                "sender": sender,
-                                                "revision": room.revision,
-                                                "merged": did_merge,
-                                                "content": next_content,
-                                            })
-                                            .to_string();
-                                            (msg, Some((room.revision, delta_ops, room.crdt.clone())))
-                                        } else {
-                                            (raw_str, None)
-                                        }
-                                    };
-                                    if let Some((rev, delta_ops, crdt_snap)) = journal_batch
-                                        && !delta_ops.is_empty()
-                                    {
-                                        let _ = append_crdt_journal_ops(
-                                            &state.scripts_dir,
-                                            &room_id,
-                                            rev,
-                                            &sender,
-                                            delta_ops,
-                                            crdt_snap,
-                                        )
-                                        .await;
-                                    }
-                                    let _ = tx.send(broadcast_payload);
-                                }
-                                "cursor_move" => {
-                                    if let Some(ref sender) = tracked_client_id {
-                                        let raw_user = val
-                                            .get("username")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("Writer")
-                                            .trim();
-                                        let username: String = if raw_user.is_empty() {
-                                            "Writer".to_string()
-                                        } else {
-                                            raw_user.chars().take(32).collect()
-                                        };
-                                        let color = sanitize_hex_color(
-                                            val.get("color")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("#5cc8ff"),
-                                        );
-                                        let line = val.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                                        let col = val.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-
-                                        let cursors_msg = {
-                                            let mut rooms = state.rooms.write().await;
-                                            if let Some(room) = rooms.get_mut(&room_id) {
-                                                if room.cursors.len() < 64 || room.cursors.contains_key(sender) {
-                                                    room.cursors.insert(
-                                                        sender.clone(),
-                                                        PeerCursor {
-                                                            client_id: sender.clone(),
-                                                            username,
-                                                            color,
-                                                            line,
-                                                            col,
-                                                        },
-                                                    );
-                                                }
-                                                let list: Vec<&PeerCursor> = room.cursors.values().collect();
-                                                Some(serde_json::json!({ "type": "cursors", "cursors": list }).to_string())
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        if let Some(m) = cursors_msg {
-                                            let _ = tx.send(m);
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let _ = tx.send(raw_str);
-                                }
-                            }
-                        } else {
-                            let _ = tx.send(raw_str);
+                            AfterMessage::Close => break,
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    _ => {}
-                }
-            }
-            broadcast_msg = rx.recv() => {
-                match broadcast_msg {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+                broadcast = rx.recv() => match broadcast {
                     Ok(msg) => {
                         if socket.send(Message::Text(msg.into())).await.is_err() {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    // This client missed messages, so its text may be wrong. Make it rejoin.
                     Err(_) => break,
-                }
+                },
             }
         }
     }
 
-    // Drop our broadcast subscription before locking `rooms` so `receiver_count()` reflects
-    // the exact count of remaining active peers without race conditions.
+    // Dropped before the count below, so it covers exactly the remaining peers.
     drop(rx);
+    leave_room(&state, &room_id, client_id.as_deref()).await;
+}
 
-    let (remaining_peers, drained_room) = {
-        let mut rooms = state.rooms.write().await;
-        if let Some(room) = rooms.get_mut(&room_id) {
-            if let Some(ref cid) = tracked_client_id {
-                room.cursors.remove(cid);
-                let list: Vec<&PeerCursor> = room.cursors.values().collect();
-                let _ = room
-                    .tx
-                    .send(serde_json::json!({ "type": "cursors", "cursors": list }).to_string());
+fn peers_message(peers: usize) -> String {
+    serde_json::json!({ "type": "peers", "peers": peers }).to_string()
+}
+
+/// Subscribe to a room, loading it from the script file and the CRDT journal if nobody is in it.
+async fn join_room(
+    state: &AppState,
+    room_id: &str,
+    connection: &str,
+    can_write: bool,
+) -> Option<(
+    broadcast::Sender<String>,
+    broadcast::Receiver<String>,
+    String,
+)> {
+    let _persist = state.persist_lock.lock().await;
+    if !state.rooms.read().await.contains_key(room_id) {
+        let room = load_room(state, room_id).await?;
+        state.rooms.write().await.insert(room_id.to_string(), room);
+    }
+    let rooms = state.rooms.read().await;
+    let room = rooms.get(room_id)?;
+    let rx = room.tx.subscribe();
+    let welcome = room.joined_message(room_id, connection, can_write);
+    Some((room.tx.clone(), rx, welcome))
+}
+
+async fn load_room(state: &AppState, room_id: &str) -> Option<RoomState> {
+    let path = resolve_existing_script(&state.scripts_dir, room_id).await;
+    let mut saved = String::new();
+    if let Some(p) = &path {
+        // An unreadable file must not become an empty room: leaving it would empty the file.
+        saved = match tokio::fs::read_to_string(p).await {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("md2script: cannot open room '{room_id}': {e}");
+                return None;
             }
-            let peers = room.tx.receiver_count();
-            if peers == 0 {
-                let evicted = rooms.remove(&room_id);
-                (0, evicted.map(|r| (r.revision, r.content)))
-            } else {
-                (peers, None)
-            }
-        } else {
-            (0, None)
-        }
+        };
+    }
+    let hydrated = hydrate_crdt_room(&state.scripts_dir, room_id, &saved)
+        .await
+        .unwrap_or_else(|_| HydratedCrdtRoom {
+            revision: 1,
+            content: saved.clone(),
+            crdt: CrdtDoc::from_initial_text(&saved),
+            recovered_from_journal: false,
+        });
+    if hydrated.recovered_from_journal
+        && let Some(p) = &path
+        && tokio::fs::write(p, &hydrated.content).await.is_ok()
+    {
+        saved = hydrated.content.clone();
+    }
+    Some(RoomState::new(hydrated, saved))
+}
+
+async fn handle_client_message(
+    state: &AppState,
+    room_id: &str,
+    connection: &str,
+    can_write: bool,
+    client_id: &mut Option<String>,
+    text: &str,
+) -> AfterMessage {
+    let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
+        return AfterMessage::Close;
     };
-
-    if let Some((final_rev, final_content)) = drained_room {
-        if let Some(existing_path) = resolve_existing_script(&state.scripts_dir, &room_id).await {
-            let _ = tokio::fs::write(&existing_path, &final_content).await;
-        }
-        let compacted_crdt = CrdtDoc::from_initial_text(&final_content);
-        let _ = checkpoint_crdt_for_disk(
-            &state.scripts_dir,
-            &room_id,
-            final_rev,
-            &final_content,
-            compacted_crdt,
+    if !can_write
+        && matches!(
+            message,
+            ClientMessage::CrdtOps { .. } | ClientMessage::ContentSync { .. }
         )
-        .await;
-    } else {
-        let _ = tx.send(
+    {
+        return AfterMessage::Tell(
             serde_json::json!({
-                "type": "peers",
-                "peers": remaining_peers,
+                "type": "error",
+                "message": "Forbidden: viewer role has read-only access",
             })
             .to_string(),
         );
+    }
+    let applied = match message {
+        ClientMessage::CrdtOps { sender, epoch, ops } => {
+            let _persist = state.persist_lock.lock().await;
+            update_room_locked(state, room_id, &sender, |room| {
+                let author = Author {
+                    sender: &sender,
+                    connection,
+                };
+                room.apply_ops(author, epoch.as_deref(), ops)
+            })
+            .await
+        }
+        ClientMessage::ContentSync {
+            sender,
+            epoch,
+            base_content,
+            content,
+        } => {
+            let _persist = state.persist_lock.lock().await;
+            update_room_locked(state, room_id, &sender, |room| {
+                let author = Author {
+                    sender: &sender,
+                    connection,
+                };
+                Some(room.apply_content(author, epoch.as_deref(), base_content.as_deref(), content))
+            })
+            .await
+        }
+        ClientMessage::CursorMove {
+            sender,
+            username,
+            color,
+            line,
+            col,
+        } => {
+            let id: String = sender.trim().chars().take(48).collect();
+            if !id.is_empty() {
+                let name: String = username.trim().chars().take(32).collect();
+                let cursor = PeerCursor {
+                    client_id: id.clone(),
+                    username: if name.is_empty() {
+                        "Writer".to_string()
+                    } else {
+                        name
+                    },
+                    color: sanitize_hex_color(&color),
+                    line: line.max(1),
+                    col: col.max(1),
+                };
+                let previous = client_id.replace(id);
+                move_cursor(state, room_id, previous.as_deref(), cursor).await;
+            }
+            true
+        }
+        ClientMessage::Unknown => true,
+    };
+    if applied {
+        AfterMessage::Continue
+    } else {
+        AfterMessage::Close
+    }
+}
+
+async fn move_cursor(
+    state: &AppState,
+    room_id: &str,
+    previous_id: Option<&str>,
+    cursor: PeerCursor,
+) {
+    let mut rooms = state.rooms.write().await;
+    let Some(room) = rooms.get_mut(room_id) else {
+        return;
+    };
+    if let Some(old) = previous_id
+        && old != cursor.client_id
+    {
+        room.cursors.remove(old);
+    }
+    if room.cursors.len() < 64 || room.cursors.contains_key(&cursor.client_id) {
+        room.cursors.insert(cursor.client_id.clone(), cursor);
+    }
+    let _ = room.tx.send(room.cursors_message());
+}
+
+/// Change a live room, journal the change, then broadcast it. Returns `false` if the room is
+/// gone or the change was refused. The caller holds `persist_lock`.
+async fn update_room_locked(
+    state: &AppState,
+    room_id: &str,
+    sender: &str,
+    change: impl FnOnce(&mut RoomState) -> Option<RoomUpdate>,
+) -> bool {
+    let (tx, update, revision, crdt) = {
+        let mut rooms = state.rooms.write().await;
+        let Some(room) = rooms.get_mut(room_id) else {
+            return false;
+        };
+        let Some(update) = change(room) else {
+            return false;
+        };
+        (room.tx.clone(), update, room.revision, room.crdt.clone())
+    };
+    let dir = &state.scripts_dir;
+    let journaled = match update.journal {
+        Journal::Nothing => Ok(()),
+        Journal::Ops(ops) => append_crdt_journal_ops(dir, room_id, revision, sender, ops, crdt)
+            .await
+            .map(|_compacted| ()),
+        Journal::Checkpoint => checkpoint_unflushed_crdt(dir, room_id, revision, crdt).await,
+    };
+    if let Err(e) = journaled {
+        eprintln!("md2script: cannot journal edits to '{room_id}': {e:#}");
+    }
+    let _ = tx.send(update.message);
+    true
+}
+
+/// Bring edits that another program made to the script file into its live room.
+/// The caller holds `persist_lock`.
+async fn merge_external_edit_locked(state: &AppState, slug: &str, disk: &str) {
+    let edited_outside = state
+        .rooms
+        .read()
+        .await
+        .get(slug)
+        .is_some_and(|room| room.saved_content != disk);
+    if edited_outside {
+        update_room_locked(state, slug, "disk", |room| {
+            let merged = three_way_merge_lines(&room.saved_content, &room.content, disk);
+            room.saved_content = disk.to_string();
+            Some(room.replace_text(Author::SERVER, merged))
+        })
+        .await;
+    }
+}
+
+async fn leave_room(state: &AppState, room_id: &str, client_id: Option<&str>) {
+    let _persist = state.persist_lock.lock().await;
+    {
+        let mut rooms = state.rooms.write().await;
+        let Some(room) = rooms.get_mut(room_id) else {
+            return;
+        };
+        if let Some(id) = client_id
+            && room.cursors.remove(id).is_some()
+        {
+            let _ = room.tx.send(room.cursors_message());
+        }
+        let peers = room.tx.receiver_count();
+        if peers > 0 {
+            let _ = room.tx.send(peers_message(peers));
+            return;
+        }
+    }
+    flush_and_close_room_locked(state, room_id).await;
+}
+
+/// Write the last writer's text to the script file, then forget the room.
+/// The caller holds `persist_lock`.
+async fn flush_and_close_room_locked(state: &AppState, room_id: &str) {
+    let path = resolve_existing_script(&state.scripts_dir, room_id).await;
+    if let Some(p) = &path
+        && let Ok(disk) = tokio::fs::read_to_string(p).await
+    {
+        merge_external_edit_locked(state, room_id, &disk).await;
+    }
+    let Some(room) = state.rooms.write().await.remove(room_id) else {
+        return;
+    };
+    if let Some(p) = &path
+        && room.content != room.saved_content
+        && let Err(e) = tokio::fs::write(p, &room.content).await
+    {
+        // The journal still holds the text. Leave it there so the next open recovers it.
+        eprintln!("md2script: cannot save '{room_id}': {e}");
+        return;
+    }
+    let compacted = CrdtDoc::from_initial_text(&room.content);
+    let checkpointed = checkpoint_crdt_for_disk(
+        &state.scripts_dir,
+        room_id,
+        room.revision,
+        &room.content,
+        compacted,
+    )
+    .await;
+    if let Err(e) = checkpointed {
+        eprintln!("md2script: cannot checkpoint '{room_id}': {e:#}");
     }
 }
 
@@ -2603,15 +2735,34 @@ fn build_download_response(
     filename: &str,
     bytes: Vec<u8>,
 ) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("{}; filename=\"{}\"", disp_mode, filename)
-            .parse()
-            .unwrap(),
+    // Only the two known modes: this value can come straight from the query string.
+    let mode = if disp_mode == "inline" {
+        "inline"
+    } else {
+        "attachment"
+    };
+    // Header values are ASCII, so other names travel percent-encoded (RFC 6266).
+    let ascii_name: String = filename
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            ' '..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let disposition = format!(
+        "{mode}; filename=\"{ascii_name}\"; filename*=UTF-8''{}",
+        percent_encode_component(filename)
     );
-    (StatusCode::OK, headers, bytes).into_response()
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn read_script_with_journal_recovery(
@@ -2619,14 +2770,24 @@ async fn read_script_with_journal_recovery(
     slug: &str,
     path: &Path,
 ) -> Result<String, (StatusCode, String)> {
-    if let Some(room) = state.rooms.read().await.get(slug)
-        && room.tx.receiver_count() > 0
-    {
-        return Ok(room.content.clone());
-    }
+    let _persist = state.persist_lock.lock().await;
+    read_script_locked(state, slug, path).await
+}
+
+/// Current text of a script: the live room if there is one, otherwise the file plus any edits
+/// that a crash left in the journal. The caller holds `persist_lock`.
+async fn read_script_locked(
+    state: &AppState,
+    slug: &str,
+    path: &Path,
+) -> Result<String, (StatusCode, String)> {
     let disk_content = tokio::fs::read_to_string(path)
         .await
         .map_err(internal_err)?;
+    merge_external_edit_locked(state, slug, &disk_content).await;
+    if let Some(room) = state.rooms.read().await.get(slug) {
+        return Ok(room.content.clone());
+    }
     if let Ok(Some(recovered)) =
         recover_unflushed_manuscript(&state.scripts_dir, slug, &disk_content).await
     {
@@ -2636,46 +2797,61 @@ async fn read_script_with_journal_recovery(
     Ok(disk_content)
 }
 
-async fn write_script_to_disk(
+/// Save a script. The caller holds `persist_lock`.
+async fn write_script_locked(
     state: &AppState,
     slug: &str,
-    content: &str,
-) -> Result<Json<SavedScriptDetail>, (StatusCode, String)> {
+    save: &SaveScriptRequest,
+) -> Result<SavedScriptDetail, (StatusCode, String)> {
     let dir = &state.scripts_dir;
     tokio::fs::create_dir_all(dir).await.map_err(internal_err)?;
-    let path = resolve_existing_script(dir, slug)
-        .await
-        .unwrap_or_else(|| dir.join(format!("{}.fountain", slug)));
+    let existing = resolve_existing_script(dir, slug).await;
+    let current = match &existing {
+        Some(p) => Some(read_script_locked(state, slug, p).await?),
+        None => None,
+    };
+    let path = existing.unwrap_or_else(|| dir.join(format!("{}.fountain", slug)));
 
-    tokio::fs::write(&path, content)
+    // A connected editor already sent its edits to the room, and its copy may be older.
+    if !save.live {
+        update_room_locked(state, slug, "http", |room| {
+            let next = match &save.base_content {
+                Some(base) => three_way_merge_lines(base, &room.content, &save.content),
+                None => save.content.clone(),
+            };
+            Some(room.replace_text(Author::SERVER, next))
+        })
+        .await;
+    }
+    let live_room = state
+        .rooms
+        .read()
+        .await
+        .get(slug)
+        .map(|room| (room.revision, room.content.clone(), room.crdt.clone()));
+    let (rev, content, crdt_snap) = live_room.unwrap_or_else(|| {
+        let next = match (&save.base_content, &current) {
+            (Some(base), Some(ours)) => three_way_merge_lines(base, ours, &save.content),
+            _ => save.content.clone(),
+        };
+        let crdt = CrdtDoc::from_initial_text(&next);
+        (1, next, crdt)
+    });
+
+    tokio::fs::write(&path, &content)
         .await
         .map_err(internal_err)?;
-
-    let (rev, crdt_snap) = {
-        let mut rooms = state.rooms.write().await;
-        if let Some(room) = rooms.get_mut(slug) {
-            if room.content != content {
-                let _ = room.crdt.local_edit_to_text("http", content);
-                room.revision += 1;
-                room.content = content.to_string();
-                room.history.push((room.revision, content.to_string()));
-                if room.history.len() > 36 {
-                    room.history.remove(0);
-                }
-            }
-            (room.revision, room.crdt.clone())
-        } else {
-            (1, CrdtDoc::from_initial_text(content))
-        }
-    };
-    let _ = checkpoint_crdt_for_disk(dir, slug, rev, content, crdt_snap).await;
+    if let Some(room) = state.rooms.write().await.get_mut(slug) {
+        room.saved_content = content.clone();
+    }
+    let _ = checkpoint_crdt_for_disk(dir, slug, rev, &content, crdt_snap).await;
 
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("script.fountain")
         .to_string();
-    let title = infer_script_title(content, slug);
+    let title = infer_script_title(&content, slug);
     let meta = load_script_meta(dir, slug).await;
     if let Ok(fmeta) = tokio::fs::metadata(&path).await {
         let _ = sync_fts_scripts(
@@ -2684,7 +2860,7 @@ async fn write_script_to_disk(
                 slug: slug.to_string(),
                 project: meta.project.clone(),
                 title: title.clone(),
-                content: content.to_string(),
+                content: content.clone(),
                 size_bytes: content.len() as u64,
                 mtime_ns: metadata_mtime_ns(&fmeta),
             }],
@@ -2692,13 +2868,73 @@ async fn write_script_to_disk(
         .await;
     }
 
-    Ok(Json(SavedScriptDetail {
+    Ok(SavedScriptDetail {
         id: slug.to_string(),
         filename,
         title,
-        content: content.to_string(),
+        content,
         meta,
-    }))
+    })
+}
+
+async fn list_script_ids(dir: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if is_script_file(&path)
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Map a requested id to a script id: the file with exactly that name, else the one matching its
+/// slug, else the slug itself. The result is a listed name or a slug, so never a path.
+async fn resolve_script_id(dir: &Path, requested: &str) -> String {
+    let ids = list_script_ids(dir).await;
+    if ids.iter().any(|id| id == requested) {
+        return requested.to_string();
+    }
+    let slug = sanitize_slug(requested);
+    if ids.contains(&slug) {
+        return slug;
+    }
+    // File systems that ignore case would open this file for the slug anyway.
+    ids.into_iter()
+        .find(|id| id.to_lowercase() == slug)
+        .unwrap_or(slug)
+}
+
+/// Slug for a new script that no file and no live room uses. The caller holds `persist_lock`.
+async fn unused_script_id(state: &AppState, requested: &str) -> String {
+    let mut taken: HashSet<String> = list_script_ids(&state.scripts_dir)
+        .await
+        .iter()
+        .map(|id| id.to_lowercase())
+        .collect();
+    taken.extend(state.rooms.read().await.keys().cloned());
+    let slug = sanitize_slug(requested);
+    if !taken.contains(&slug) {
+        return slug;
+    }
+    (2..)
+        .map(|n| format!("{slug}-{n}"))
+        .find(|candidate| !taken.contains(candidate))
+        .unwrap_or(slug)
+}
+
+async fn set_script_project(state: &AppState, slug: &str, project: Option<&str>) {
+    if let Some(project) = project {
+        let mut meta = load_script_meta(&state.scripts_dir, slug).await;
+        if meta.project != project {
+            meta.project = project.to_string();
+            let _ = save_script_meta(&state.scripts_dir, slug, &meta).await;
+        }
+    }
 }
 
 async fn resolve_existing_script(dir: &Path, slug: &str) -> Option<PathBuf> {

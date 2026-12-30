@@ -56,7 +56,7 @@ flowchart LR
 ```
 
 ### 1. Git-Backed Draft Checkpoints & Visual Diff
-- Creating a snapshot in **Revisions** stores an immutable record in `.workspace/studio.db` *and* creates an automatic commit inside `scripts/.git`.
+- Creating a snapshot in **Revisions** stores an immutable record in `.workspace/studio.db` *and* commits the scripts folder to a [Git history kept outside it](self-hosting.md#git-history-of-snapshots).
 - Click **Visual Diff** on any snapshot to inspect a **Side-by-Side & Word-Level Split Diff** jumping directly to any changed scene line.
 
 ### 2. Right-Margin `*` Stars & Industry Revision Colors

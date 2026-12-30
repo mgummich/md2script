@@ -1,7 +1,7 @@
 // Rust-to-WebAssembly Engine Client (`wasm32-unknown-unknown`)
 // Dispatches parse, layout, analytics, lexicon lookup, and PDF rendering to a dedicated
-// background Web Worker (`/wasm_worker.js`) so the main UI thread stays at 60/120 FPS,
-// with automatic in-thread fallback when Web Workers are unavailable.
+// background Web Worker (`/wasm_worker.js`) with single-flight parse coalescing so rapid
+// typing on 5,000+ line manuscripts never builds up a worker backlog.
 
 let wasmExports = null;
 let loadingPromise = null;
@@ -10,8 +10,21 @@ let workerDisabled = false;
 let nextReqId = 1;
 const pendingWorkerReqs = new Map();
 
+// Single-flight parse gate: at most 1 parse runs in the worker and at most 1 latest parse waits.
+let parseInFlight = false;
+let queuedParseReq = null;
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+function flushQueuedParseOnError(val) {
+  if (queuedParseReq) {
+    const q = queuedParseReq;
+    queuedParseReq = null;
+    q.resolve(val);
+  }
+  parseInFlight = false;
+}
 
 function getOrCreateWorker() {
   if (workerDisabled || typeof Worker === "undefined") return null;
@@ -38,6 +51,7 @@ function getOrCreateWorker() {
         entry.resolve(null);
       }
       pendingWorkerReqs.clear();
+      flushQueuedParseOnError(null);
     };
     wasmWorker = w;
     return wasmWorker;
@@ -54,6 +68,38 @@ function callWorker(action, payload) {
     const id = nextReqId++;
     pendingWorkerReqs.set(id, { resolve });
     w.postMessage({ id, action, payload });
+  });
+}
+
+function callWorkerCoalescedParse(payload) {
+  const w = getOrCreateWorker();
+  if (!w) return Promise.resolve(null);
+
+  if (parseInFlight) {
+    return new Promise((resolve) => {
+      if (queuedParseReq) {
+        queuedParseReq.resolve({ __superseded: true });
+      }
+      queuedParseReq = { payload, resolve };
+    });
+  }
+
+  parseInFlight = true;
+  const runNext = (curPayload, curResolve) => {
+    callWorker("parse", curPayload).then((res) => {
+      curResolve(res);
+      if (queuedParseReq) {
+        const next = queuedParseReq;
+        queuedParseReq = null;
+        runNext(next.payload, next.resolve);
+      } else {
+        parseInFlight = false;
+      }
+    });
+  };
+
+  return new Promise((resolve) => {
+    runNext(payload, resolve);
   });
 }
 
@@ -116,7 +162,7 @@ export async function preloadWasmEngine() {
 }
 
 export async function wasmParseOffline(payload) {
-  const workerRes = await callWorker("parse", payload);
+  const workerRes = await callWorkerCoalescedParse(payload);
   if (workerRes) return workerRes;
   const exp = await preloadMainThreadFallback();
   if (!exp) return null;

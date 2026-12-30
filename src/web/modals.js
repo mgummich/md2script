@@ -1499,12 +1499,15 @@ function diffWordsPairHtml(oldLine, newLine) {
   return [left, right];
 }
 
+const HTML_ESCAPE_TEST_RE = /[&<>"]/;
+const HTML_ESCAPE_GLOBAL_RE = /[&<>"]/g;
+const HTML_ESCAPE_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+
 export function escapeHtml(s) {
-  return String(s || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  const str = String(s || "");
+  return HTML_ESCAPE_TEST_RE.test(str)
+    ? str.replace(HTML_ESCAPE_GLOBAL_RE, (ch) => HTML_ESCAPE_MAP[ch])
+    : str;
 }
 
 const esc = escapeHtml;

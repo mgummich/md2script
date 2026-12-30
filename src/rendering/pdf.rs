@@ -350,7 +350,7 @@ pub fn render_watermarked_batch_zip(
     // Paginate & typeset once; watermarks are stamped at PDF stream emission time without altering pagination.
     let mut laid = layout_script_with_changed_set(doc, base_options.clone(), changed_set);
 
-    for recipient in recipients {
+    for (index, recipient) in recipients.iter().enumerate() {
         let rec = recipient.trim();
         if rec.is_empty() {
             continue;
@@ -358,7 +358,8 @@ pub fn render_watermarked_batch_zip(
         laid.options.watermark = Some(rec.to_string());
         let pdf_bytes = render_pdf(&laid);
         let rec_slug = crate::fountain::sanitize_slug(rec);
-        let fname = format!("{}-{}.pdf", base_slug, rec_slug);
+        // Numbered, because two recipients can share a name and ZIP entries must be unique.
+        let fname = format!("{}-{:02}-{}.pdf", base_slug, index + 1, rec_slug);
         zip.start_file(fname, zip_opts)?;
         zip.write_all(&pdf_bytes)?;
     }

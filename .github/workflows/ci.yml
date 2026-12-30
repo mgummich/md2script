@@ -47,6 +47,9 @@ jobs:
       - name: Run standardized CI gate (make check)
         run: make check
 
+      - name: Run the editor in a real browser (make test-browser)
+        run: make test-browser
+
       - name: Run doctests, runnable examples & CLI/link doc-rot check (make docs-check)
         run: make docs-check
 

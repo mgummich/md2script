@@ -1,11 +1,12 @@
 # Standardized developer interface for md2script
+RUSTUP_BIN := $(shell if [ -x /opt/homebrew/opt/rustup/bin/cargo ]; then echo /opt/homebrew/opt/rustup/bin/; elif [ -x "$(HOME)/.cargo/bin/cargo" ]; then echo "$(HOME)/.cargo/bin/"; fi)
 CARGO ?= cargo
-RUSTC_WASM ?= rustc
-CARGO_WASM ?= $(CARGO)
+RUSTC_WASM ?= $(RUSTUP_BIN)rustc
+CARGO_WASM ?= $(RUSTUP_BIN)cargo
 CARGO_FLAGS ?=
 WEB_DIR ?= src/web
 
-.PHONY: setup dev fmt lint test check build wasm docs-serve docs-build docs-check clean
+.PHONY: setup dev fmt lint test test-web test-browser check build wasm docs-serve docs-build docs-check clean
 
 setup:
 	rustup component add rustfmt clippy
@@ -22,7 +23,15 @@ lint:
 	$(CARGO) clippy $(CARGO_FLAGS) --all-targets -- -D warnings
 	@for f in $(WEB_DIR)/*.js; do node --check "$$f" || exit 1; done
 
-test:
+test-web:
+	node --test tests/web/room_sync.test.mjs
+
+# Drives a real Chrome against a throwaway server and workspace.
+test-browser:
+	$(CARGO) build $(CARGO_FLAGS)
+	node --test tests/web/browser_smoke.mjs
+
+test: test-web
 	$(CARGO) test $(CARGO_FLAGS) --all-targets
 	$(CARGO) test $(CARGO_FLAGS) --doc
 

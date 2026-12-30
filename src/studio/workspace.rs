@@ -3,26 +3,27 @@ use crate::layout::CustomPdfPage;
 pub use crate::store::{FtsScriptSyncEntry, WorkspaceSearchHit};
 use crate::store::{
     HydratedCrdtRoom, ScriptCacheUpdate, WorkspaceScriptIndex, db_append_crdt_ops,
-    db_checkpoint_crdt_for_disk, db_delete_script_records, db_delete_share, db_delete_user,
-    db_find_user, db_get_snapshot, db_has_any_users, db_hydrate_crdt_room, db_insert_session,
-    db_insert_share, db_insert_snapshot, db_list_shares_for_script, db_list_snapshots,
-    db_load_all_shares, db_load_script_meta, db_load_script_project_summaries, db_load_sessions,
-    db_load_sprints, db_load_users, db_load_workspace_script_index, db_pending_crdt_op_count,
-    db_record_sprint, db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share,
-    db_revoke_session, db_save_script_meta, db_save_sprints_full, db_search_workspace,
-    db_sync_fts_scripts, db_upsert_script_cache_entries, db_upsert_user, with_db,
+    db_checkpoint_crdt_for_disk, db_checkpoint_unflushed_crdt, db_delete_script_records,
+    db_delete_share, db_delete_user, db_find_user, db_get_snapshot, db_has_any_users,
+    db_hydrate_crdt_room, db_insert_session, db_insert_share, db_insert_snapshot,
+    db_list_shares_for_script, db_list_snapshots, db_load_script_meta, db_load_sprints,
+    db_load_users, db_load_workspace_script_index, db_pending_crdt_op_count, db_record_sprint,
+    db_recover_unflushed_manuscript, db_resolve_session, db_resolve_share, db_revoke_session,
+    db_save_script_meta, db_search_workspace, db_sync_fts_scripts, db_upsert_script_cache_entries,
+    db_upsert_user, with_db,
 };
+use crate::studio::history::commit_scripts;
 use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use subtle::ConstantTimeEq;
-use tokio::process::Command;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -253,10 +254,8 @@ pub fn hash_password_sha256(password: &str, salt: &str) -> String {
     hex
 }
 
-pub async fn has_any_users(scripts_dir: &Path) -> bool {
-    with_db(scripts_dir, |conn| db_has_any_users(conn))
-        .await
-        .unwrap_or(false)
+pub async fn has_any_users(scripts_dir: &Path) -> Result<bool> {
+    with_db(scripts_dir, |conn| db_has_any_users(conn)).await
 }
 
 pub async fn load_users(scripts_dir: &Path) -> Vec<UserAccount> {
@@ -348,12 +347,6 @@ pub async fn verify_user_credentials(
     .flatten()
 }
 
-pub async fn load_persisted_sessions(scripts_dir: &Path) -> Vec<PersistedSession> {
-    with_db(scripts_dir, |conn| db_load_sessions(conn))
-        .await
-        .unwrap_or_default()
-}
-
 pub async fn create_persisted_session(
     scripts_dir: &Path,
     username: &str,
@@ -395,12 +388,6 @@ pub async fn revoke_persisted_session(scripts_dir: &Path, token: &str) -> Result
     let tok = token.trim().to_string();
     let now = Utc::now().timestamp().max(0) as u64;
     with_db(scripts_dir, move |conn| db_revoke_session(conn, &tok, now)).await
-}
-
-pub async fn load_share_links(scripts_dir: &Path) -> Vec<ShareLink> {
-    with_db(scripts_dir, |conn| db_load_all_shares(conn))
-        .await
-        .unwrap_or_default()
 }
 
 pub async fn list_share_links_for_script(scripts_dir: &Path, script_id: &str) -> Vec<ShareLink> {
@@ -464,26 +451,6 @@ pub async fn create_share_link_with_options(
     .await
 }
 
-pub async fn create_share_link(
-    scripts_dir: &Path,
-    script_id: &str,
-    label: &str,
-    created_by: &str,
-) -> Result<ShareLink> {
-    create_share_link_with_options(scripts_dir, script_id, label, created_by, None, None).await
-}
-
-pub async fn resolve_share_link(scripts_dir: &Path, token: &str) -> Option<ShareLink> {
-    let tok = token.trim().to_string();
-    if tok.is_empty() {
-        return None;
-    }
-    with_db(scripts_dir, move |conn| db_resolve_share(conn, &tok))
-        .await
-        .ok()
-        .flatten()
-}
-
 pub async fn verify_share_link_access(
     scripts_dir: &Path,
     token: &str,
@@ -528,8 +495,19 @@ pub async fn delete_share_link(scripts_dir: &Path, token: &str) -> Result<bool> 
 }
 
 /// Pure-Rust line-level 3-way merge (`diff3` shared-anchor algorithm) for concurrent real-time
-/// WebSocket co-editing without dropping non-overlapping peer edits.
+/// WebSocket co-editing without dropping non-overlapping peer edits. If both sides changed the
+/// same line, `theirs` (the incoming edit) wins.
 pub fn three_way_merge_lines(base: &str, ours: &str, theirs: &str) -> String {
+    merge_lines(base, ours, theirs, true)
+}
+
+/// Same merge, but `ours` wins overlaps. Used for a few late keystrokes in `theirs`, which must
+/// not bring back text that a bulk edit in `ours` has replaced.
+pub(crate) fn rebase_lines(base: &str, ours: &str, theirs: &str) -> String {
+    merge_lines(base, ours, theirs, false)
+}
+
+fn merge_lines(base: &str, ours: &str, theirs: &str, prefer_theirs: bool) -> String {
     if ours == theirs || base == theirs {
         return ours.to_string();
     }
@@ -579,9 +557,21 @@ pub fn three_way_merge_lines(base: &str, ours: &str, theirs: &str) -> String {
             // Concurrent insertions at the exact same gap: keep both cleanly
             merged.extend_from_slice(o_chunk);
             merged.extend_from_slice(t_chunk);
-        } else {
-            // True same-line overlap: favor latest incoming edit without breaking Fountain syntax
+        } else if let Some(added) = o_chunk.strip_prefix(b_chunk) {
+            // One side edited lines, the other only added new ones right next to them.
             merged.extend_from_slice(t_chunk);
+            merged.extend_from_slice(added);
+        } else if let Some(added) = o_chunk.strip_suffix(b_chunk) {
+            merged.extend_from_slice(added);
+            merged.extend_from_slice(t_chunk);
+        } else if let Some(added) = t_chunk.strip_prefix(b_chunk) {
+            merged.extend_from_slice(o_chunk);
+            merged.extend_from_slice(added);
+        } else if let Some(added) = t_chunk.strip_suffix(b_chunk) {
+            merged.extend_from_slice(added);
+            merged.extend_from_slice(o_chunk);
+        } else {
+            merged.extend_from_slice(if prefer_theirs { t_chunk } else { o_chunk });
         }
 
         if b_end < b_lines.len() {
@@ -685,6 +675,101 @@ fn lcs_index_map<'a>(a: &[&'a str], b: &[&'a str]) -> HashMap<usize, usize> {
     map
 }
 
+/// Store edited metadata and return the result. With a `base`, only what the edit changed is
+/// applied to the stored version.
+pub async fn merge_and_save_script_meta(
+    scripts_dir: &Path,
+    slug: &str,
+    base: Option<ScriptWorkspaceMeta>,
+    edited: ScriptWorkspaceMeta,
+) -> Result<ScriptWorkspaceMeta> {
+    let key = slug.to_string();
+    with_db(scripts_dir, move |conn| {
+        let merged = match base {
+            Some(b) => merge_script_meta(&b, &db_load_script_meta(conn, &key)?, &edited)?,
+            None => edited,
+        };
+        db_save_script_meta(conn, &key, &merged)?;
+        Ok(merged)
+    })
+    .await
+}
+
+/// Merge two edits of the same workspace metadata, so that writers who comment at the same time
+/// keep both comments. `base` is what the incoming edit started from.
+pub fn merge_script_meta(
+    base: &ScriptWorkspaceMeta,
+    ours: &ScriptWorkspaceMeta,
+    theirs: &ScriptWorkspaceMeta,
+) -> Result<ScriptWorkspaceMeta> {
+    let merged = merge_json(
+        &serde_json::to_value(base)?,
+        &serde_json::to_value(ours)?,
+        &serde_json::to_value(theirs)?,
+    );
+    Ok(serde_json::from_value(merged)?)
+}
+
+fn merge_json(base: &Value, ours: &Value, theirs: &Value) -> Value {
+    if theirs == base || theirs == ours {
+        return ours.clone();
+    }
+    if ours == base {
+        return theirs.clone();
+    }
+    match (ours, theirs) {
+        (Value::Object(o), Value::Object(t)) => {
+            let keys: BTreeSet<&String> = o.keys().chain(t.keys()).collect();
+            keys.into_iter()
+                .filter_map(|k| Some((k.clone(), merge_entry(base.get(k), o.get(k), t.get(k))?)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }
+        (Value::Array(o), Value::Array(t)) => {
+            let b = base.as_array().map(Vec::as_slice).unwrap_or_default();
+            merge_records(b, o, t).unwrap_or_else(|| theirs.clone())
+        }
+        (Value::String(o), Value::String(t)) if o.contains('\n') || t.contains('\n') => {
+            three_way_merge_lines(base.as_str().unwrap_or_default(), o, t).into()
+        }
+        _ => theirs.clone(),
+    }
+}
+
+/// Merge one keyed value. `None` means it was deleted by one side and unchanged by the other.
+fn merge_entry(
+    base: Option<&Value>,
+    ours: Option<&Value>,
+    theirs: Option<&Value>,
+) -> Option<Value> {
+    match (ours, theirs) {
+        (Some(o), Some(t)) => Some(merge_json(base.unwrap_or(&Value::Null), o, t)),
+        (Some(one), None) | (None, Some(one)) => (base != Some(one)).then(|| one.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Merge lists of records identified by `id` (comments, shelf, pages) or `name` (themes).
+/// Returns `None` if some record has neither.
+fn merge_records(base: &[Value], ours: &[Value], theirs: &[Value]) -> Option<Value> {
+    fn index(list: &[Value]) -> Option<Vec<(&str, &Value)>> {
+        list.iter()
+            .map(|v| Some((v.get("id").or_else(|| v.get("name"))?.as_str()?, v)))
+            .collect()
+    }
+    fn find<'a>(list: &[(&str, &'a Value)], key: &str) -> Option<&'a Value> {
+        list.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+    let (b, o, t) = (index(base)?, index(ours)?, index(theirs)?);
+    // New records are added at the front, so records only `ours` has come first.
+    let only_ours = o.iter().filter(|(k, _)| find(&t, k).is_none());
+    let merged = only_ours
+        .chain(&t)
+        .filter_map(|(k, _)| merge_entry(find(&b, k), find(&o, k), find(&t, k)))
+        .collect();
+    Some(Value::Array(merged))
+}
+
 pub async fn load_script_meta(scripts_dir: &Path, slug: &str) -> ScriptWorkspaceMeta {
     let key = slug.to_string();
     with_db(scripts_dir, move |conn| db_load_script_meta(conn, &key))
@@ -703,14 +788,6 @@ pub async fn save_script_meta(
         db_save_script_meta(conn, &key, &cloned)
     })
     .await
-}
-
-pub async fn load_script_project_summaries(
-    scripts_dir: &Path,
-) -> HashMap<String, (String, Option<String>)> {
-    with_db(scripts_dir, |conn| db_load_script_project_summaries(conn))
-        .await
-        .unwrap_or_default()
 }
 
 pub async fn load_workspace_script_index(scripts_dir: &Path) -> WorkspaceScriptIndex {
@@ -768,11 +845,6 @@ pub async fn load_sprints(scripts_dir: &Path) -> SprintTracker {
         .unwrap_or_default()
 }
 
-pub async fn save_sprints(scripts_dir: &Path, tracker: &SprintTracker) -> Result<()> {
-    let cloned = tracker.clone();
-    with_db(scripts_dir, move |conn| db_save_sprints_full(conn, &cloned)).await
-}
-
 pub async fn record_sprint_session(
     scripts_dir: &Path,
     daily_word_goal: Option<usize>,
@@ -785,9 +857,11 @@ pub async fn record_sprint_session(
     .await
 }
 
-/// Create an immutable revision snapshot in WAL-mode SQLite AND commit to local Git history inside `scripts_dir`.
+/// Create an immutable revision snapshot in WAL-mode SQLite and, if `history_dir` is given, commit
+/// the scripts folder to the Git history there. A failing commit does not fail the snapshot.
 pub async fn create_snapshot(
     scripts_dir: &Path,
+    history_dir: Option<&Path>,
     slug: &str,
     label: &str,
     revision_color: Option<String>,
@@ -798,7 +872,13 @@ pub async fn create_snapshot(
     let short_uid = &Uuid::new_v4().to_string()[..6];
     let id = format!("{}-{}", stamp, short_uid);
 
-    let git_commit = try_git_commit(scripts_dir, &format!("[{}] {}", slug, label)).await;
+    let git_commit = match history_dir {
+        Some(history) => commit_scripts(history, scripts_dir, &format!("[{}] {}", slug, label))
+            .await
+            .inspect_err(|e| eprintln!("md2script: snapshot not added to Git history: {e:#}"))
+            .ok(),
+        None => None,
+    };
 
     let rec = SnapshotRecord {
         id,
@@ -876,6 +956,26 @@ pub async fn append_crdt_journal_ops(
     .await
 }
 
+pub async fn checkpoint_unflushed_crdt(
+    scripts_dir: &Path,
+    script_id: &str,
+    revision: u64,
+    crdt: CrdtDoc,
+) -> Result<()> {
+    let sid = script_id.to_string();
+    let disk_fallback =
+        match tokio::fs::read_to_string(scripts_dir.join(format!("{}.fountain", sid))).await {
+            Ok(s) => Some(s),
+            Err(_) => tokio::fs::read_to_string(scripts_dir.join(format!("{}.md", sid)))
+                .await
+                .ok(),
+        };
+    with_db(scripts_dir, move |conn| {
+        db_checkpoint_unflushed_crdt(conn, &sid, revision, &crdt, disk_fallback.as_deref())
+    })
+    .await
+}
+
 pub async fn checkpoint_crdt_for_disk(
     scripts_dir: &Path,
     script_id: &str,
@@ -911,51 +1011,6 @@ pub async fn pending_crdt_journal_ops(scripts_dir: &Path, script_id: &str) -> us
     })
     .await
     .unwrap_or(0)
-}
-
-async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {
-    if tokio::fs::metadata(scripts_dir.join(".git")).await.is_err() {
-        let _ = Command::new("git")
-            .args(["-c", "safe.directory=*", "init"])
-            .current_dir(scripts_dir)
-            .output()
-            .await;
-    }
-    let _ = Command::new("git")
-        .args(["-c", "safe.directory=*", "add", "-A"])
-        .current_dir(scripts_dir)
-        .output()
-        .await;
-    let _ = Command::new("git")
-        .args([
-            "-c",
-            "safe.directory=*",
-            "-c",
-            "user.name=md2script",
-            "-c",
-            "user.email=studio@md2script.local",
-            "commit",
-            "-m",
-            message,
-            "--allow-empty",
-        ])
-        .current_dir(scripts_dir)
-        .output()
-        .await
-        .ok()?;
-    let rev = Command::new("git")
-        .args(["-c", "safe.directory=*", "rev-parse", "--short", "HEAD"])
-        .current_dir(scripts_dir)
-        .output()
-        .await
-        .ok()?;
-    if rev.status.success() {
-        let hash = String::from_utf8_lossy(&rev.stdout).trim().to_string();
-        if !hash.is_empty() {
-            return Some(hash);
-        }
-    }
-    None
 }
 
 /// Seed built-in community-style JavaScript plugins in `./plugins/` on startup.
@@ -1164,6 +1219,51 @@ window.Md2ScriptPlugins.register({
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn thread(id: &str, text: &str) -> ReviewThread {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "line": 1, "author": "Anna", "text": text,
+            "resolved": false, "created_at": "", "replies": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn metadata_merge_keeps_additions_edits_and_deletions_of_both_writers() {
+        let base = ScriptWorkspaceMeta {
+            lookbook_md: "Tone\n\nRules\n".into(),
+            review_threads: vec![thread("old", "resolve me"), thread("kept", "draft")],
+            ..ScriptWorkspaceMeta::default()
+        };
+        let mut ours = base.clone();
+        ours.review_threads.remove(0);
+        ours.review_threads.insert(0, thread("ours", "new"));
+        ours.lookbook_md = "Dark tone\n\nRules\n".into();
+        let mut theirs = base.clone();
+        theirs.review_threads[1].text = "final".into();
+        theirs.review_threads.insert(0, thread("theirs", "new"));
+        theirs.lookbook_md = "Tone\n\nStrict rules\n".into();
+        theirs.project = "Series".into();
+
+        let merged = merge_script_meta(&base, &ours, &theirs).unwrap();
+        let threads: Vec<_> = merged
+            .review_threads
+            .iter()
+            .map(|t| (t.id.as_str(), t.text.as_str()))
+            .collect();
+        assert_eq!(
+            threads,
+            [("ours", "new"), ("theirs", "new"), ("kept", "final")]
+        );
+        assert_eq!(merged.lookbook_md, "Dark tone\n\nStrict rules\n");
+        assert_eq!(merged.project, "Series");
+    }
+
+    #[test]
+    fn three_way_merge_keeps_a_line_added_next_to_an_edited_one() {
+        assert_eq!(three_way_merge_lines("A\n", "A\nB\n", "A!\n"), "A!\nB\n");
+        assert_eq!(three_way_merge_lines("A\n", "A!\n", "B\nA\n"), "B\nA!\n");
+    }
 
     #[test]
     fn three_way_merge_preserves_concurrent_non_overlapping_edits() {

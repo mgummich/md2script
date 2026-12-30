@@ -53,6 +53,7 @@ export function renderTimeline(container, laidOut, activeLine, onJump) {
         class="tl-scene-seg${isCurrent ? " active" : ""}"
         style="width:${w.toFixed(3)}%; --seg-color:${bg}"
         data-line="${s.line}"
+        data-end-line="${s.end_line}"
         data-page="${s.page}"
         title="${esc(tip)}"
       ><span>${esc(s.scene_number || "")}</span></div>`;
@@ -96,4 +97,15 @@ export function renderTimeline(container, laidOut, activeLine, onJump) {
       onJump(Number(el.dataset.line), Number(el.dataset.page || 0));
     });
   });
+}
+
+export function syncTimelineActiveLine(container, activeLine) {
+  if (!container) return;
+  const segs = container.querySelectorAll(".tl-scene-seg[data-line][data-end-line]");
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const start = Number(seg.dataset.line);
+    const end = Number(seg.dataset.endLine);
+    seg.classList.toggle("active", activeLine >= start && activeLine <= end);
+  }
 }

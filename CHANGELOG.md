@@ -3,6 +3,32 @@
 All notable changes to **md2script** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- **Lost scripts**: Importing, templates, and new scripts always create their own file and never overwrite one. Offline edits can no longer land in another script. Non-Latin titles keep their letters, and files with any name in the scripts folder can be opened.
+- **Lost co-writing edits**: Autosave stores the shared text instead of one browser's copy. Edits in flight during a bulk paste are rebased. The editor reconnects by itself and merges offline work. Files changed by other programs are merged into open rooms.
+- **Lost comments and notes**: Metadata edits by several writers are merged, and peers are notified after saving.
+- **Undo** survives autosave.
+- **Uptime**: An expired session no longer blocks the server, and a malformed `disposition` no longer panics.
+- Uploaded images load while login is on. Watermarked batches accept repeated and non-Latin recipient names.
+
+### Security
+- Unreadable user databases answer `503` instead of opening the API. The last admin cannot be removed.
+- Limits on password, token, and passcode guesses cannot be bypassed with `X-Forwarded-For` or the share page.
+- WebSockets from other origins are refused, unknown messages are not relayed, uploaded SVGs are sandboxed, and archive imports have a size limit.
+- `docker-compose.yml` publishes the port on `127.0.0.1` only.
+- Snapshots no longer run Git inside the scripts folder, where planted settings or hooks could run commands as the server.
+
+### Changed
+- The WebSocket protocol has epochs and acknowledgements; see the [API reference](docs/reference/api-and-plugins.md). Reload open tabs after upgrading.
+- Deleting a script asks for confirmation.
+- The Git history of snapshots moved out of the scripts folder to `--history-dir` (Docker: volume `/data/history`). Existing commits are copied; `scripts/.git` stays as it is. See the [self-hosting guide](docs/guides/self-hosting.md#git-history-of-snapshots).
+- `create_snapshot` takes the history folder as its second argument.
+
+### Removed
+- Unused library functions: `load_persisted_sessions`, `load_share_links`, `create_share_link`, `resolve_share_link`, `load_script_project_summaries`, `save_sprints`, and `CrdtDoc::materialize_nodes`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

@@ -80,7 +80,6 @@ cp target/wasm32-unknown-unknown/release/md2script.wasm web/engine.wasm
 md2script/
 ├── scripts/                      # Mounted manuscript workspace (--scripts-dir)
 │   ├── the-glass-horizon.fountain
-│   ├── .git/                     # Auto-initialized local Git repo for draft snapshots
 │   └── .workspace/
 │       ├── studio.db             # WAL-mode SQLite store (users, sessions, shares, sprints, meta, snapshots, CRDT journal)
 │       └── assets/               # Uploaded PNG/JPEG images for Lookbooks & PDF embedding

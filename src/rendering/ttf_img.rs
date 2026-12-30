@@ -980,12 +980,20 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
         _ => return Err(anyhow!("Unsupported PNG color type")),
     };
 
-    let mut zlib = ZlibDecoder::new(&idat_compressed[..]);
-    let mut raw = Vec::new();
-    zlib.read_to_end(&mut raw)?;
-
+    // The size comes from the file itself, so bound it before allocating anything from it.
+    // Decoding holds up to 8 bytes per pixel (RGBA input, RGB and alpha output): 320 MB at most.
+    const MAX_PIXELS: u64 = 40_000_000;
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(anyhow!("PNG image is too large"));
+    }
+    let raw_bytes = (u64::from(width) * bpp as u64 + 1) * u64::from(height);
     let stride = width as usize * bpp;
-    let expected = (stride + 1) * height as usize;
+    let expected = raw_bytes as usize;
+
+    let mut raw = Vec::new();
+    ZlibDecoder::new(&idat_compressed[..])
+        .take(raw_bytes)
+        .read_to_end(&mut raw)?;
     if raw.len() < expected {
         return Err(anyhow!("Truncated PNG IDAT stream"));
     }
@@ -1098,4 +1106,20 @@ fn be_i16(b: &[u8], off: usize) -> i16 {
 }
 fn be_u32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_with_a_huge_declared_size_is_rejected_before_decoding() {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&10_000u32.to_be_bytes());
+        png.extend_from_slice(&10_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        png.extend_from_slice(&[0; 4]); // checksum, not verified
+        let err = decode_png_to_rgb(&png).err().unwrap().to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
 }

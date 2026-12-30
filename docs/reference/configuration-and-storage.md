@@ -10,7 +10,8 @@ Complete reference for server flags, environment variables, `LayoutOptions` JSON
 | :--- | :--- | :--- | :--- |
 | `--host <HOST>` | — | `127.0.0.1` | Bind interface (`0.0.0.0` in Docker/LAN). |
 | `-p, --port <PORT>` | — | `3000` | HTTP, WebSocket (`/api/ws/{id}`), and SSE (`/api/events`) port. |
-| `--scripts-dir <DIR>` | — | `scripts` | Root folder for `.fountain` / `.md` manuscripts, `.git/`, and `.workspace/`. |
+| `--scripts-dir <DIR>` | — | `scripts` | Root folder for `.fountain` / `.md` manuscripts and `.workspace/`. |
+| `--history-dir <DIR>` | — | per-user data folder | Git repository with the history of snapshots. Must be outside `--scripts-dir` and used for one scripts folder only. The default is `md2script/history/<id>` in `$XDG_DATA_HOME`, `%LOCALAPPDATA%`, or `~/.local/share`; the server prints it on startup. |
 | `--plugins-dir <DIR>` | — | `plugins` | Directory scanned for browser `.js` plugins (auto-seeded on startup). |
 | `--auth-token <TOKEN>` | `MD2SCRIPT_AUTH_TOKEN` | *unset* | Static bearer/query service token verified in constant time (`subtle::ConstantTimeEq`). |
 | — | `RUST_LOG` | `info` | Standard log verbosity filter. |

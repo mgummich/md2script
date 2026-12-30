@@ -568,14 +568,27 @@ pub fn assemble_fountain_blocks(
     out
 }
 
+/// Unpacked text allowed per imported archive. Uploads are limited, but zeros compress 1000:1.
+const MAX_ARCHIVE_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Append one archive entry to `out`, charging its unpacked size to the archive's `budget`.
+fn read_archive_text(entry: impl Read, budget: &mut u64, out: &mut String) -> Result<()> {
+    let read = entry.take(*budget + 1).read_to_string(out)? as u64;
+    *budget = budget
+        .checked_sub(read)
+        .ok_or_else(|| anyhow!("Archive text exceeds the 32 MiB import limit"))?;
+    Ok(())
+}
+
 /// Import Fade In Pro `.fadein` (ZIP containing `document.xml` OSF screenplay format).
 pub fn import_fadein(bytes: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut budget = MAX_ARCHIVE_TEXT_BYTES;
     let mut xml = String::new();
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i)?;
+        let f = archive.by_index(i)?;
         if f.name().ends_with(".xml") {
-            f.read_to_string(&mut xml)?;
+            read_archive_text(f, &mut budget, &mut xml)?;
             if xml.contains("<paragraphs") || xml.contains("<document") {
                 break;
             }
@@ -656,12 +669,13 @@ fn import_osf_or_astx_xml(xml: &str) -> Result<String> {
 /// Import Celtx `.celtx` (ZIP archive containing `script*.html`).
 pub fn import_celtx(bytes: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut budget = MAX_ARCHIVE_TEXT_BYTES;
     let mut html = String::new();
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i)?;
+        let f = archive.by_index(i)?;
         let n = f.name().to_ascii_lowercase();
         if n.contains("script") && (n.ends_with(".html") || n.ends_with(".htm")) {
-            f.read_to_string(&mut html)?;
+            read_archive_text(f, &mut budget, &mut html)?;
             break;
         }
     }
@@ -1033,16 +1047,17 @@ pub fn import_textbundle(bytes: &[u8]) -> Result<(String, Option<String>)> {
     let mut fountain = None;
     let mut shelf = None;
 
+    let mut budget = MAX_ARCHIVE_TEXT_BYTES;
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i)?;
+        let f = archive.by_index(i)?;
         let name = f.name().to_string();
         if name.ends_with(".fountain") || name.ends_with(".md") || name.ends_with("text.txt") {
             let mut s = String::new();
-            f.read_to_string(&mut s)?;
+            read_archive_text(f, &mut budget, &mut s)?;
             fountain = Some(s);
         } else if name.ends_with("shelf.json") {
             let mut s = String::new();
-            f.read_to_string(&mut s)?;
+            read_archive_text(f, &mut budget, &mut s)?;
             shelf = Some(s);
         }
     }
@@ -1494,10 +1509,9 @@ fn docx_para(style_id: &str, align: Option<&str>, spans: &[TextSpan]) -> String 
 /// Import Word OpenXML (`.docx`) back into strict Fountain 1.1.
 pub fn import_docx(bytes: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut budget = MAX_ARCHIVE_TEXT_BYTES;
     let mut xml = String::new();
-    archive
-        .by_name("word/document.xml")?
-        .read_to_string(&mut xml)?;
+    read_archive_text(archive.by_name("word/document.xml")?, &mut budget, &mut xml)?;
 
     let mut reader = Reader::from_str(&xml);
     let mut blocks: Vec<(String, String)> = Vec::new();

@@ -11,11 +11,18 @@ pub fn normalize_newlines(input: &str) -> Cow<'_, str> {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TextSpan {
     pub text: String,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub underline: bool,
 }
 
@@ -492,15 +499,32 @@ fn clean_action_line(raw: &str) -> String {
 fn preprocess_boneyard_and_notes(
     input: &str,
 ) -> (Vec<SourceLine>, Vec<InlineNote>, Vec<Diagnostic>) {
+    // Fast path when neither boneyards nor inline notes appear anywhere in the document.
+    if !input.contains("/*") && !input.contains("[[") {
+        let source_lines = input
+            .split('\n')
+            .enumerate()
+            .map(|(i, raw)| SourceLine {
+                no: i + 1,
+                raw: raw.to_string(),
+                two_space_blank: raw.len() >= 2 && raw.bytes().all(|b| b == b' '),
+            })
+            .collect();
+        return (source_lines, Vec::new(), Vec::new());
+    }
+
     let mut diagnostics = Vec::new();
     let mut notes = Vec::new();
 
-    // Pass 1: character scan keeping track of line number, stripping boneyard & notes,
+    // Pass 1: line-aware scan keeping track of line number, stripping boneyard & notes,
     // and remembering which lines originally had content ONLY from boneyard/notes so they vanish cleanly.
     let raw_lines: Vec<&str> = input.split('\n').collect();
     let mut line_had_non_meta = vec![false; raw_lines.len()];
     let mut line_had_meta = vec![false; raw_lines.len()];
-    let mut cleaned_per_line: Vec<String> = vec![String::new(); raw_lines.len()];
+    let mut cleaned_per_line: Vec<String> = raw_lines
+        .iter()
+        .map(|l| String::with_capacity(l.len()))
+        .collect();
 
     let bytes = input.as_bytes();
     let mut idx = 0;
@@ -857,6 +881,14 @@ fn try_parse_character(ltrimmed: &str) -> Option<(String, String, Option<String>
 
 /// Tokenize Fountain inline emphasis: `***bold italic***`, `**bold**`, `*italic*`, `_underline_`, and `\` escapes.
 pub fn parse_inline_spans(text: &str) -> Vec<TextSpan> {
+    if !text.bytes().any(|b| matches!(b, b'*' | b'_' | b'\\')) {
+        return vec![TextSpan {
+            text: text.to_string(),
+            bold: false,
+            italic: false,
+            underline: false,
+        }];
+    }
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut spans: Vec<TextSpan> = Vec::new();
@@ -1512,13 +1544,20 @@ pub fn escape_html_or_xml(raw: &str) -> String {
     out
 }
 
+/// Lowercase file-name slug. Letters of every script are kept, so titles in Cyrillic or Kanji
+/// do not all collapse into the same fallback name.
 pub fn sanitize_slug(input: &str) -> String {
+    // File systems limit names to 255 bytes; this leaves room for suffixes and extensions.
+    const MAX_BYTES: usize = 180;
     let plain = plain_text_from_fountain(input);
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in plain.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if out.chars().count() >= 64 || out.len() >= MAX_BYTES {
+            break;
+        }
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
@@ -1531,13 +1570,23 @@ pub fn sanitize_slug(input: &str) -> String {
     if out.is_empty() {
         "screenplay".to_string()
     } else {
-        out.chars().take(64).collect()
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slugs_keep_every_alphabet_and_fit_in_a_file_name() {
+        assert_eq!(sanitize_slug("The Glass  Horizon!"), "the-glass-horizon");
+        assert_eq!(sanitize_slug("Война"), "война");
+        assert_ne!(sanitize_slug("羅生門"), sanitize_slug("七人の侍"));
+        assert_eq!(sanitize_slug("../../etc/passwd"), "etc-passwd");
+        assert!(sanitize_slug(&"羅".repeat(500)).len() <= 180);
+        assert!(!sanitize_slug("...").is_empty());
+    }
 
     #[test]
     fn parses_title_page_and_strict_fountain_elements() {
