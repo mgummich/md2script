@@ -18,10 +18,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Limits on password, token, and passcode guesses cannot be bypassed with `X-Forwarded-For` or the share page.
 - WebSockets from other origins are refused, unknown messages are not relayed, uploaded SVGs are sandboxed, and archive imports have a size limit.
 - `docker-compose.yml` publishes the port on `127.0.0.1` only.
+- Snapshots no longer run Git inside the scripts folder, where planted settings or hooks could run commands as the server.
 
 ### Changed
 - The WebSocket protocol has epochs and acknowledgements; see the [API reference](docs/reference/api-and-plugins.md). Reload open tabs after upgrading.
 - Deleting a script asks for confirmation.
+- The Git history of snapshots moved out of the scripts folder to `--history-dir` (Docker: volume `/data/history`). Existing commits are copied; `scripts/.git` stays as it is. See the [self-hosting guide](docs/guides/self-hosting.md#git-history-of-snapshots).
+- `create_snapshot` takes the history folder as its second argument.
 
 ### Removed
 - Unused library functions: `load_persisted_sessions`, `load_share_links`, `create_share_link`, `resolve_share_link`, `load_script_project_summaries`, `save_sprints`, and `CrdtDoc::materialize_nodes`.

@@ -25,6 +25,7 @@ Running `md2script` with no arguments defaults to `md2script serve`.
 | `-p, --port <PORT>` | `3000` | HTTP & WebSocket listen port. |
 | `--scripts-dir <DIR>` | `scripts` | Directory holding `.fountain` / `.md` manuscripts and `.workspace/studio.db`. |
 | `--plugins-dir <DIR>` | `plugins` | Directory holding browser `.js` plugins. |
+| `--history-dir <DIR>` | per-user data folder | Git history of snapshots. Must be outside `--scripts-dir`. |
 | `--auth-token <TOKEN>` | `$MD2SCRIPT_AUTH_TOKEN` | Optional static bearer/query token overriding `MD2SCRIPT_AUTH_TOKEN`. |
 
 ```bash

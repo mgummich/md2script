@@ -50,12 +50,12 @@ async function freePort() {
   return port;
 }
 
-let scripts, profile, port, server, chrome, cdp;
+let scripts, history, profile, port, server, chrome, cdp;
 const file = (name) => join(scripts, name);
 const read = (name) => readFile(file(name), "utf8");
 
 async function startServer() {
-  server = spawn(SERVER, ["serve", "--host", "127.0.0.1", "--port", String(port), "--scripts-dir", scripts, "--auth-token", TOKEN], {
+  server = spawn(SERVER, ["serve", "--host", "127.0.0.1", "--port", String(port), "--scripts-dir", scripts, "--history-dir", history, "--auth-token", TOKEN], {
     stdio: ["ignore", "ignore", "inherit"],
   });
   await waitFor("server", async () => (await fetch(`http://127.0.0.1:${port}/api/health`)).ok);
@@ -165,6 +165,7 @@ class Tab {
 before(async () => {
   if (skip) return;
   scripts = await mkdtemp(join(tmpdir(), "md2script-browser-"));
+  history = await mkdtemp(join(tmpdir(), "md2script-history-"));
   profile = await mkdtemp(join(tmpdir(), "md2script-chrome-"));
   await writeFile(file("alpha.fountain"), "INT. ALPHA - DAY\n");
   await writeFile(file("bravo.fountain"), "INT. BRAVO - DAY\n");
@@ -176,7 +177,7 @@ before(async () => {
 after(async () => {
   cdp?.socket.close();
   await Promise.all([stop(chrome), stop(server)]);
-  for (const dir of [scripts, profile]) {
+  for (const dir of [scripts, history, profile]) {
     if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });

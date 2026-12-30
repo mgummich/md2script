@@ -10,6 +10,7 @@ use crate::layout::{
 };
 use crate::pdf::render_pdf_with_assets;
 use crate::server::{AppState, build_router, ensure_scripts_dir, sanitize_slug};
+use crate::studio::history::prepare_history;
 use crate::workspace::{ensure_plugins_dir, has_any_users};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -106,6 +107,9 @@ enum Commands {
         scripts_dir: PathBuf,
         #[arg(long, default_value = "plugins")]
         plugins_dir: PathBuf,
+        /// Git history of snapshots, outside the scripts folder [default: per-user data folder]
+        #[arg(long)]
+        history_dir: Option<PathBuf>,
         /// Optional bearer/query authentication token (overrides MD2SCRIPT_AUTH_TOKEN)
         #[arg(long)]
         auth_token: Option<String>,
@@ -187,6 +191,7 @@ pub async fn run_cli() -> Result<()> {
         port: 3000,
         scripts_dir: PathBuf::from("scripts"),
         plugins_dir: PathBuf::from("plugins"),
+        history_dir: None,
         auth_token: None,
     }) {
         Commands::Serve {
@@ -194,6 +199,7 @@ pub async fn run_cli() -> Result<()> {
             port,
             scripts_dir,
             plugins_dir,
+            history_dir,
             auth_token,
         } => {
             ensure_scripts_dir(&scripts_dir)
@@ -205,6 +211,17 @@ pub async fn run_cli() -> Result<()> {
 
             let mut state = AppState::new(scripts_dir.clone(), PathBuf::from("src/web"));
             state.plugins_dir = plugins_dir;
+            if history_dir.is_some() {
+                state.history_dir = history_dir;
+            }
+            // Copying an old history can take a while, so do it before anyone waits for a snapshot.
+            match &state.history_dir {
+                Some(dir) => match prepare_history(dir, &scripts_dir).await {
+                    Ok(()) => println!("Snapshot history: {}", dir.display()),
+                    Err(e) => eprintln!("md2script: snapshots stay out of Git history: {e:#}"),
+                },
+                None => eprintln!("md2script: no home folder; set --history-dir for Git history"),
+            }
             if let Some(tok) = auth_token {
                 state.auth_token = Some(tok);
             }

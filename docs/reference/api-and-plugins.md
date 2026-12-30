@@ -45,7 +45,7 @@ Public endpoints that do **not** require a studio login:
 | `GET /api/scripts/{id}/meta` | `viewer`+ | Returns `ScriptWorkspaceMeta` (`project`, `episode_code`, `shelf`, `lookbook_md`, `character_groups`, `review_threads`, `custom_pages`, `custom_themes`). |
 | `PUT /api/scripts/{id}/meta` | `editor`+ | Body is a `ScriptWorkspaceMeta` plus optional `base` (the metadata you started from) and `client_id`. With `base`, only your changes are applied to the stored version. Returns the merged result and sends `meta_sync` to the room. |
 | `GET /api/scripts/{id}/snapshots` | `viewer`+ | Lists `SnapshotSummary` entries without loading full manuscript blobs. |
-| `POST /api/scripts/{id}/snapshots` | `editor`+ | Body `{ "label", "revision_color"?, "content" }`. Commits to `scripts/.git` and stores snapshot in SQLite. |
+| `POST /api/scripts/{id}/snapshots` | `editor`+ | Body `{ "label", "revision_color"?, "content" }`. Stores the snapshot in SQLite and commits the scripts folder to the Git history (`--history-dir`). `git_commit` is `null` if the commit failed; the server log says why. |
 | `GET /api/scripts/{id}/snapshots/{snap_id}` | `viewer`+ | Returns full `SnapshotRecord` including historical `content`. |
 | `GET /api/scripts/{id}/shares` | `viewer`+ | Lists active redacted `ShareLink` tokens for `{id}`. |
 | `POST /api/scripts/{id}/shares` | `editor`+ | Body `{ "label"?, "ttl_hours"?, "passcode"? }`. Creates a `/share/{token}` link. |

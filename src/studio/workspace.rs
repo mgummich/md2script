@@ -12,6 +12,7 @@ use crate::store::{
     db_save_script_meta, db_search_workspace, db_sync_fts_scripts, db_upsert_script_cache_entries,
     db_upsert_user, with_db,
 };
+use crate::studio::history::commit_scripts;
 use anyhow::{Result, anyhow};
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
@@ -23,7 +24,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use subtle::ConstantTimeEq;
-use tokio::process::Command;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -857,9 +857,11 @@ pub async fn record_sprint_session(
     .await
 }
 
-/// Create an immutable revision snapshot in WAL-mode SQLite AND commit to local Git history inside `scripts_dir`.
+/// Create an immutable revision snapshot in WAL-mode SQLite and, if `history_dir` is given, commit
+/// the scripts folder to the Git history there. A failing commit does not fail the snapshot.
 pub async fn create_snapshot(
     scripts_dir: &Path,
+    history_dir: Option<&Path>,
     slug: &str,
     label: &str,
     revision_color: Option<String>,
@@ -870,7 +872,13 @@ pub async fn create_snapshot(
     let short_uid = &Uuid::new_v4().to_string()[..6];
     let id = format!("{}-{}", stamp, short_uid);
 
-    let git_commit = try_git_commit(scripts_dir, &format!("[{}] {}", slug, label)).await;
+    let git_commit = match history_dir {
+        Some(history) => commit_scripts(history, scripts_dir, &format!("[{}] {}", slug, label))
+            .await
+            .inspect_err(|e| eprintln!("md2script: snapshot not added to Git history: {e:#}"))
+            .ok(),
+        None => None,
+    };
 
     let rec = SnapshotRecord {
         id,
@@ -1003,51 +1011,6 @@ pub async fn pending_crdt_journal_ops(scripts_dir: &Path, script_id: &str) -> us
     })
     .await
     .unwrap_or(0)
-}
-
-async fn try_git_commit(scripts_dir: &Path, message: &str) -> Option<String> {
-    if tokio::fs::metadata(scripts_dir.join(".git")).await.is_err() {
-        let _ = Command::new("git")
-            .args(["-c", "safe.directory=*", "init"])
-            .current_dir(scripts_dir)
-            .output()
-            .await;
-    }
-    let _ = Command::new("git")
-        .args(["-c", "safe.directory=*", "add", "-A"])
-        .current_dir(scripts_dir)
-        .output()
-        .await;
-    let _ = Command::new("git")
-        .args([
-            "-c",
-            "safe.directory=*",
-            "-c",
-            "user.name=md2script",
-            "-c",
-            "user.email=studio@md2script.local",
-            "commit",
-            "-m",
-            message,
-            "--allow-empty",
-        ])
-        .current_dir(scripts_dir)
-        .output()
-        .await
-        .ok()?;
-    let rev = Command::new("git")
-        .args(["-c", "safe.directory=*", "rev-parse", "--short", "HEAD"])
-        .current_dir(scripts_dir)
-        .output()
-        .await
-        .ok()?;
-    if rev.status.success() {
-        let hash = String::from_utf8_lossy(&rev.stdout).trim().to_string();
-        if !hash.is_empty() {
-            return Some(hash);
-        }
-    }
-    None
 }
 
 /// Seed built-in community-style JavaScript plugins in `./plugins/` on startup.

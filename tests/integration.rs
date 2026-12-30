@@ -19,6 +19,7 @@ async fn full_screenwriting_suite_end_to_end() {
 
     let mut state = AppState::new(tmp_dir.clone(), PathBuf::from("web"));
     state.auth_token = None;
+    state.history_dir = Some(tmp_dir.with_extension("history"));
     let app = build_router(state);
 
     // 1. Studio index & modular JS assets serve cleanly

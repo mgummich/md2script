@@ -17,6 +17,7 @@ services:
     volumes:
       - ./scripts:/data/scripts
       - ./plugins:/data/plugins
+      - history:/data/history
     environment:
       # Optional static service token (in addition to or instead of Argon2id UI users):
       # MD2SCRIPT_AUTH_TOKEN: "replace-with-openssl-rand-hex-32"
@@ -29,6 +30,9 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+
+volumes:
+  history:
 ```
 
 Launch or upgrade in place:
@@ -132,11 +136,25 @@ Because `.workspace/studio.db` runs in WAL mode, you can take consistent hot bac
 # 1. Online atomic backup of the SQLite studio database
 sqlite3 scripts/.workspace/studio.db ".backup '/backups/studio-$(date +%F).db'"
 
-# 2. Archive plain-text scripts, Git revision history, and uploaded lookbook images
+# 2. Archive plain-text scripts and uploaded lookbook images
 tar -czf "/backups/scripts-$(date +%F).tar.gz" \
   --exclude="scripts/.workspace/studio.db*" \
   scripts/
+
+# 3. Archive the Git history of snapshots (the folder printed on startup)
+tar -czf "/backups/history-$(date +%F).tar.gz" -C "$HISTORY_DIR" .
 ```
+
+With Docker Compose, step 3 is `docker compose exec -T md2script tar -czf - -C /data/history . > history.tar.gz`.
+
+### Git History of Snapshots
+Every snapshot also commits the scripts folder to a Git repository in `--history-dir` (Docker: the `history` volume). It is kept outside the scripts folder because Git runs commands named in a repository's settings, and anyone who can write to a shared folder could plant them there.
+
+- **Upgrading**: On the first start, commits on the current branch of an existing `scripts/.git` are copied over. That folder is never changed or used again. Delete it if only md2script used it, or keep using it as your own repository.
+- **If copying fails**, the log says why and snapshots are stored only in SQLite. It is tried again on the next snapshot or start. To begin a new history instead, move `scripts/.git` away.
+- **Look at the history**: `git --git-dir <history-dir> log --stat`.
+- **It holds the database too**: Commits include `.workspace/studio.db` with password hashes and login sessions. Treat the folder and its backups as secret. Its permissions allow only the server's user.
+- With plain `docker run`, name the volume (`-v md2script-history:/data/history`), or the history is lost with the container.
 
 ### Automatic Legacy JSON Migration
 Upgrading an older deployment that stored `_users.json`, `_sessions.json`, `_shares.json`, `_sprints.json`, `*.meta.json`, or `snapshots/*/*.json` requires **zero manual steps**:

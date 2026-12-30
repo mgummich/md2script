@@ -981,11 +981,12 @@ fn decode_png_to_rgb(bytes: &[u8]) -> Result<PdfEmbeddedImage> {
     };
 
     // The size comes from the file itself, so bound it before allocating anything from it.
-    const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
-    let raw_bytes = (u64::from(width) * bpp as u64 + 1).saturating_mul(u64::from(height));
-    if raw_bytes > MAX_RAW_BYTES {
+    // Decoding holds up to 8 bytes per pixel (RGBA input, RGB and alpha output): 320 MB at most.
+    const MAX_PIXELS: u64 = 40_000_000;
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(anyhow!("PNG image is too large"));
     }
+    let raw_bytes = (u64::from(width) * bpp as u64 + 1) * u64::from(height);
     let stride = width as usize * bpp;
     let expected = raw_bytes as usize;
 
@@ -1105,4 +1106,20 @@ fn be_i16(b: &[u8], off: usize) -> i16 {
 }
 fn be_u32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_with_a_huge_declared_size_is_rejected_before_decoding() {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&10_000u32.to_be_bytes());
+        png.extend_from_slice(&10_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        png.extend_from_slice(&[0; 4]); // checksum, not verified
+        let err = decode_png_to_rgb(&png).err().unwrap().to_string();
+        assert!(err.contains("too large"), "{err}");
+    }
 }

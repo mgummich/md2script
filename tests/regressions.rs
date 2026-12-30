@@ -612,3 +612,156 @@ async fn uploaded_svg_is_served_without_script_rights() {
             .contains("sandbox")
     );
 }
+
+/* ---------- Git history of snapshots ---------- */
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {err}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+async fn take_snapshot(app: &axum::Router, label: &str) -> Value {
+    let body = json!({ "label": label, "content": "INT. LAB - DAY\n" });
+    let res = call(app, "POST", "/api/scripts/pilot/snapshots", &[], Some(body)).await;
+    assert_eq!(res.status, StatusCode::OK);
+    res.json()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshots_never_run_commands_planted_in_the_scripts_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_workspace("git-planted").await;
+    let marker = dir.with_extension("marker");
+    let payload = dir.join("payload.sh");
+    std::fs::write(
+        &payload,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // One repository in the folder itself, and one nested in it as a submodule would be.
+    for repo in [dir.clone(), dir.join("nested")] {
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        write_script(&repo, "x.fountain", "INT. X - DAY\n");
+        git(&repo, &["add", "x.fountain"]);
+        git(&repo, &["commit", "-qm", "old"]);
+        git(
+            &repo,
+            &["config", "core.fsmonitor", payload.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::copy(&payload, repo.join(".git/hooks/pre-commit")).unwrap();
+    }
+
+    let mut state = state_for(&dir);
+    state.history_dir = Some(dir.with_extension("history"));
+    let app = build_router(state);
+    for label in ["one", "two"] {
+        assert!(take_snapshot(&app, label).await["git_commit"].is_string());
+    }
+    assert!(!marker.exists(), "a planted command ran");
+
+    // Files are still added, changed and removed as before.
+    std::fs::remove_file(dir.join("x.fountain")).unwrap();
+    write_script(&dir, "Война.md", "new");
+    take_snapshot(&app, "three").await;
+    let history = dir.with_extension("history");
+    let tree = git(
+        &history,
+        &[
+            "-c",
+            "core.quotePath=off",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "HEAD",
+        ],
+    );
+    let has = |name: &str| tree.lines().any(|line| line == name);
+    assert!(
+        has("pilot.fountain") && has("Война.md") && !has("x.fountain"),
+        "{tree}"
+    );
+}
+
+#[tokio::test]
+async fn existing_snapshot_history_moves_out_of_the_scripts_folder() {
+    let dir = temp_workspace("git-move").await;
+    let history = dir.with_extension("history");
+    git(&dir, &["init", "-q", "-b", "drafts"]);
+    write_script(&dir, "pilot.fountain", "INT. OLD - DAY\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "loose"]);
+    git(&dir, &["commit", "-qm", "packed", "--allow-empty"]);
+    git(&dir, &["gc", "-q"]); // Moves objects into a pack and the branch into packed-refs.
+    git(&dir, &["commit", "-qm", "newest", "--allow-empty"]);
+    let old_head = git(&dir, &["rev-parse", "HEAD"]);
+
+    let mut state = state_for(&dir);
+    state.history_dir = Some(history.clone());
+    let app = build_router(state);
+    let first = take_snapshot(&app, "White").await;
+    take_snapshot(&app, "Blue").await;
+
+    let log = git(&history, &["log", "--format=%s"]);
+    let subjects: Vec<_> = log.lines().collect();
+    assert_eq!(
+        subjects,
+        ["[pilot] Blue", "[pilot] White", "newest", "packed", "loose"]
+    );
+    let short = git(&history, &["rev-parse", "--short", "HEAD~1"]);
+    assert_eq!(first["git_commit"], short);
+    assert_eq!(
+        git(&history, &["show", "HEAD~4:pilot.fountain"]),
+        "INT. OLD - DAY"
+    );
+    // The folder's own repository may be the writer's: it is copied, never changed.
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), old_head);
+}
+
+#[tokio::test]
+async fn history_that_cannot_be_moved_is_not_silently_replaced() {
+    let dir = temp_workspace("git-broken").await;
+    let history = dir.with_extension("history");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["commit", "-qm", "old", "--allow-empty"]);
+    let objects = dir.join(".git/objects");
+    std::fs::rename(&objects, dir.join(".git/away")).unwrap();
+    std::fs::create_dir(&objects).unwrap();
+
+    let mut state = state_for(&dir);
+    state.history_dir = Some(history.clone());
+    let app = build_router(state);
+    assert!(take_snapshot(&app, "a").await["git_commit"].is_null());
+
+    // Once the old repository is readable again, nothing has been lost.
+    std::fs::remove_dir_all(&objects).unwrap();
+    std::fs::rename(dir.join(".git/away"), &objects).unwrap();
+    assert!(take_snapshot(&app, "b").await["git_commit"].is_string());
+    assert_eq!(git(&history, &["log", "--format=%s"]), "[pilot] b\nold");
+}
+
+#[tokio::test]
+async fn history_inside_the_scripts_folder_is_refused() {
+    let dir = temp_workspace("git-inside").await;
+    // Someone with access to the folder prepared a repository that looks already set up.
+    let planted = dir.join("history");
+    git(&dir, &["init", "-q", "--bare", "history"]);
+    std::fs::write(planted.join("md2script-ready"), "").unwrap();
+
+    let mut state = state_for(&dir);
+    state.history_dir = Some(planted);
+    let app = build_router(state);
+    assert!(take_snapshot(&app, "a").await["git_commit"].is_null());
+    let list = call(&app, "GET", "/api/scripts/pilot/snapshots", &[], None).await;
+    assert_eq!(list.json().as_array().unwrap().len(), 1, "still in SQLite");
+}

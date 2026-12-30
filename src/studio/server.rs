@@ -20,6 +20,7 @@ use crate::pdf::{render_pdf_with_assets, render_watermarked_batch_zip};
 use crate::store::{
     FtsScriptSyncEntry, HydratedCrdtRoom, LastAdminError, ScriptCacheUpdate, WorkspaceSearchHit,
 };
+use crate::studio::history::default_history_dir;
 use crate::studio::room::{Author, Journal, RoomUpdate};
 pub use crate::studio::room::{PeerCursor, RoomState};
 use crate::templates::{FEATURE_FILM_TEMPLATE, ScriptTemplate, builtin_templates};
@@ -101,6 +102,8 @@ pub struct AppState {
     pub scripts_dir: PathBuf,
     pub web_dir: PathBuf,
     pub plugins_dir: PathBuf,
+    /// Git repository for snapshots, outside `scripts_dir`. Without it they are only in SQLite.
+    pub history_dir: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub fs_events_tx: broadcast::Sender<String>,
     pub rooms: Arc<RwLock<HashMap<String, RoomState>>>,
@@ -122,6 +125,7 @@ impl AppState {
             .map(|n| n.get())
             .unwrap_or(4);
         Self {
+            history_dir: default_history_dir(&scripts_dir),
             scripts_dir,
             web_dir,
             plugins_dir: PathBuf::from("plugins"),
@@ -1104,11 +1108,10 @@ async fn api_auth_login(
             .to_ascii_lowercase()
     );
     state.check_auth_rate_limit(&rate_key).await?;
-    let token_guess_allowed = state.check_auth_rate_limit(&token_rate_key).await;
 
     // 1. Direct shared studio token login
     if req.token.is_some() {
-        token_guess_allowed.clone()?;
+        state.check_auth_rate_limit(&token_rate_key).await?;
     }
     if let Some(provided_tok) = req
         .token
@@ -1161,7 +1164,8 @@ async fn api_auth_login(
             })));
         }
         if let Some(ref expected) = state.auth_token
-            && token_guess_allowed.is_ok()
+            // Checked only now, because parallel guesses may have failed while this one queued.
+            && state.check_auth_rate_limit(&token_rate_key).await.is_ok()
             && token_matches_constant_time(p.trim(), expected)
         {
             state.clear_auth_failures(&rate_key).await;
@@ -1392,6 +1396,7 @@ async fn api_public_share_pdf(
 ) -> Result<Response, (StatusCode, String)> {
     let pass = extract_share_passcode(&query, &headers);
     let (share, content) = load_verified_shared_script(&state, &token, pass).await?;
+    let _permit = state.acquire_heavy_job_permit().await?;
     let doc = parse_fountain(&content);
     let laid = layout_script_with_changed_set(&doc, LayoutOptions::default(), &HashSet::new());
     let pdf = render_pdf_with_assets(&laid, Some(&state.scripts_dir));
@@ -2154,6 +2159,7 @@ async fn api_create_snapshot(
     let saved = write_script_locked(&state, &slug, &save).await?;
     let snap = create_snapshot(
         &state.scripts_dir,
+        state.history_dir.as_deref(),
         &slug,
         &req.label,
         req.revision_color,

@@ -8,6 +8,8 @@ services:
     volumes:
       - ./scripts:/data/scripts
       - ./plugins:/data/plugins
+      # Git history of snapshots. Keep it out of ./scripts: Git runs commands from its settings.
+      - history:/data/history
     environment:
       # Optional bearer/query token for private self-hosted deployments:
       # MD2SCRIPT_AUTH_TOKEN: "change-me"
@@ -26,3 +28,6 @@ services:
       retries: 3
       start_period: 5s
     restart: unless-stopped
+
+volumes:
+  history:

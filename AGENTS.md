@@ -43,7 +43,7 @@ See [docs/explanation/architecture.md](docs/explanation/architecture.md) and [do
   - `src/collab/` (`crdt.rs`, `wasm_api.rs`): Character-level RGA CRDT sequence (`O(N+M)` causal-chain splice) and `extern "C"` WASM FFI exports.
 - **Native Server & Interop (`#[cfg(not(target_arch = "wasm32"))]`)**:
   - `src/interop/` (`formats.rs`, `melter.rs` [`pub(crate)`]): EPUB 3, DOCX, FDX, HTML, RTF, 10-CPI TXT, TextBundle, and internal `/ToUnicode` CMap PDF Melter.
-  - `src/studio/` (`server.rs`, `room.rs` [live room state and merge rules, no I/O], `workspace.rs`, `store.rs` [`pub(crate)` `db_*` SQL helpers], `cli.rs`): Axum routes, RBAC middleware, CRDT WebSocket rooms, Git snapshots, and WAL SQLite repository.
+  - `src/studio/` (`server.rs`, `room.rs` [live room state and merge rules, no I/O], `history.rs` [Git history of snapshots], `workspace.rs`, `store.rs` [`pub(crate)` `db_*` SQL helpers], `cli.rs`): Axum routes, RBAC middleware, CRDT WebSocket rooms, Git snapshots, and WAL SQLite repository.
   - `src/web/`: Embedded SPA modules (`app.js`, `modals.js`, `corkboard.js`, `timeline.js`, `analytics.js`, `overview.js`, `crdt_client.js`, `wasm_client.js`, `sw.js`, `engine.wasm`).
 - `tests/integration.rs`: Black-box end-to-end HTTP, PDF, Unicode subsetting, CRDT WAL crash-recovery, and security regression tests.
 - `tests/regressions.rs`: One black-box test per fixed bug (data loss, auth, uptime). `tests/common/`: shared HTTP/WebSocket helpers.
@@ -65,6 +65,7 @@ See [docs/explanation/architecture.md](docs/explanation/architecture.md) and [do
 - Modifying SQLite table schemas in `src/studio/store.rs` (requires bumping `SCHEMA_VERSION` and adding a migration path).
 
 ### NEVER
+- Run `git` in or on a repository inside the scripts folder, or use `git add` in `history.rs`: both load settings that others may have planted.
 - Import `tokio`, `std::fs`, `rusqlite`, or OS/network crates inside `parser`, `rendering` (outside `#[cfg(not(target_arch = "wasm32"))]`), `craft`, or `collab` — doing so breaks `wasm32-unknown-unknown`.
 - Expose `studio::store::db_*` raw SQL helpers outside the crate or bypass canonicalized path checks in `load_workspace_image`.
 - Commit `target/`, `site/`, `.workspace/studio.db*`, or unescaped user HTML.

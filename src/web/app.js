@@ -253,28 +253,40 @@ function serialized(task) {
   };
 }
 
-/** Asset URL -> promise of a local blob URL. Asset names are unique, so entries never go stale. */
-const assetBlobUrls = new Map();
+/** Asset URL -> promise of a data URL. Asset names are unique, so entries never go stale. */
+const assetDataUrls = new Map();
 
-/** `<img>` cannot send the login token, so uploaded images are fetched with it instead. */
+function toDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * `<img>` cannot send the login token, so uploaded images are fetched with it instead.
+ * A blob URL would belong to our origin: opening an SVG through it could run its scripts here.
+ */
 async function setImageSource(img, src) {
   if (!state.authToken || !src.startsWith("/api/assets/")) {
     img.src = src;
     return;
   }
-  if (!assetBlobUrls.has(src)) {
-    assetBlobUrls.set(
+  if (!assetDataUrls.has(src)) {
+    assetDataUrls.set(
       src,
       apiFetch(src).then(async (res) => {
         if (!res.ok) throw new Error(`${src}: ${res.status}`);
-        return URL.createObjectURL(await res.blob());
+        return toDataUrl(await res.blob());
       })
     );
   }
   try {
-    img.src = await assetBlobUrls.get(src);
+    img.src = await assetDataUrls.get(src);
   } catch (_) {
-    assetBlobUrls.delete(src);
+    assetDataUrls.delete(src);
   }
 }
 
